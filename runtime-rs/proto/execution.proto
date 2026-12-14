@@ -1,0 +1,138 @@
+syntax = "proto3";
+
+package companyos.execution.v1;
+
+// CompanyOS execution-runtime contract (Phase D Slice 9 §14).
+//
+// Deliberately minimal: three unary RPCs and one capability-shaped request.
+// New work arrives as a new `kind` string served by a registered capability
+// handler, NOT as a new RPC. Streaming is intentionally absent — it will be
+// added when a capability actually produces incremental output (process
+// stdout/stderr), not because gRPC supports it (§38).
+//
+// This file is the single source of truth for both sides: Rust compiles it
+// with prost/tonic at build time, the TypeScript adapter loads it at runtime
+// via @grpc/proto-loader. There is no hand-written duplicate of these shapes.
+
+service ExecutionRuntime {
+  rpc Execute(ExecuteRequest) returns (ExecuteResponse);
+  rpc Cancel(CancelRequest) returns (CancelResponse);
+  rpc Health(HealthRequest) returns (HealthResponse);
+}
+
+// Correlation only — never authority. Authorization happened in the
+// TypeScript control plane before this request was ever constructed (§8).
+message ExecutionMetadata {
+  string agent_run_id = 1;
+  string tool_execution_id = 2;
+  string background_job_id = 3;
+}
+
+message ExecuteRequest {
+  // Contract version asserted by the server. A mismatch is refused outright
+  // with PROTOCOL_VERSION_MISMATCH — never silently coerced (§15/§62).
+  uint32 protocol_version = 1;
+
+  string execution_id = 2;
+  string kind = 3;
+  string workspace_id = 4;
+
+  // JSON-encoded capability payload. Kept opaque at the protocol level so a
+  // new capability does not require a proto change; each capability handler
+  // owns and validates its own schema.
+  string payload_json = 5;
+
+  // Real, enforced deadline. Memory/CPU limit fields are deliberately absent
+  // from this contract: nothing here enforces them, and a declared-but-
+  // ignored limit reads as a guarantee the runtime does not provide. They
+  // arrive with the first capability that actually spawns a process.
+  uint64 timeout_ms = 6;
+  ExecutionMetadata metadata = 7;
+}
+
+enum ExecutionStatus {
+  EXECUTION_STATUS_UNSPECIFIED = 0;
+  EXECUTION_STATUS_SUCCEEDED = 1;
+  EXECUTION_STATUS_FAILED = 2;
+  EXECUTION_STATUS_CANCELLED = 3;
+  EXECUTION_STATUS_TIMED_OUT = 4;
+}
+
+message ExecutionError {
+  // One of the ExecutionErrorCode strings the control plane already knows
+  // (INVALID_PATH, TIMED_OUT, RESOURCE_BUSY, ...). The worker never invents a
+  // parallel taxonomy (§33).
+  string code = 1;
+  string message = 2;
+}
+
+// Measured values only. No peak_memory_bytes: nothing samples it, and an
+// unmeasured gauge on the wire is fabricated telemetry (§31).
+message ExecutionMetrics {
+  uint64 duration_ms = 1;
+}
+
+// What the idempotency layer did with a request (Phase D Slice 10 §26). A
+// typed field, not an overloaded error string: a caller must be able to tell
+// "this ran now" from "this is the stored answer" from "the outcome is
+// genuinely unknown and nothing was re-run".
+enum ExecutionDisposition {
+  // Unset. A pre-Slice-10 worker leaves this field at 0, and a client reads
+  // that as "this server does not report a disposition" — which is exactly
+  // what protobuf's default-value rule already gives, and why adding this
+  // field did NOT require protocol_version 2 (§27).
+  EXECUTION_DISPOSITION_UNSPECIFIED = 0;
+  // The capability actually ran during this request.
+  EXECUTION_DISPOSITION_NEW = 1;
+  // A terminal record already existed; its stored result was returned and
+  // nothing was dispatched.
+  EXECUTION_DISPOSITION_REPLAYED = 2;
+  // Another caller currently owns this executionId. Nothing was dispatched.
+  EXECUTION_DISPOSITION_IN_PROGRESS = 3;
+  // A previous run was interrupted before its outcome was recorded and its
+  // capability is not safe to re-run. Nothing was dispatched.
+  EXECUTION_DISPOSITION_UNKNOWN_OUTCOME = 4;
+  // Refused before any dispatch: id conflict, store outage, corrupt record.
+  EXECUTION_DISPOSITION_REFUSED = 5;
+}
+
+message ExecuteResponse {
+  string execution_id = 1;
+  ExecutionStatus status = 2;
+  string output_json = 3;
+  ExecutionError error = 4;
+  ExecutionMetrics metrics = 5;
+  // Additive field 6 (§27). Old clients ignore an unknown field; new clients
+  // reading an old server see UNSPECIFIED. protocol_version stays 1.
+  ExecutionDisposition disposition = 6;
+}
+
+message CancelRequest {
+  uint32 protocol_version = 1;
+  string execution_id = 2;
+}
+
+message CancelResponse {
+  // False when the id was already finished or never seen — cancelling an
+  // unknown execution is a benign no-op, not an error.
+  bool cancelled = 1;
+}
+
+message HealthRequest {
+  uint32 protocol_version = 1;
+}
+
+message HealthResponse {
+  bool ready = 1;
+  uint32 active_executions = 2;
+  uint32 capacity = 3;
+  string version = 4;
+  uint32 protocol_version = 5;
+  // Capability ids actually registered in this build (§44) — the client
+  // verifies before sending rather than discovering by way of an error.
+  repeated string capabilities = 6;
+  // Result of a REAL round trip against the execution store, not a constant
+  // (§45). `ready` above is false when this is false: a runtime that cannot
+  // deduplicate cannot safely accept work.
+  bool execution_store_ready = 7;
+}

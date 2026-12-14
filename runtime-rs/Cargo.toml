@@ -1,0 +1,60 @@
+[package]
+name = "companyos-execution-runtime"
+version = "0.1.0"
+edition = "2021"
+description = "CompanyOS execution runtime — replaceable execution muscle beneath the TypeScript control plane"
+publish = false
+
+[dependencies]
+tonic = "0.14"
+# tonic 0.14 moved the prost codec into its own crate; the generated service
+# code references it by path, so it must be a direct dependency.
+tonic-prost = "0.14"
+prost = "0.14"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "signal", "process"] }
+# Real Unix process-group semantics for process.exec (Slice 13): setsid, killpg,
+# waitpid and prctl(PR_SET_PDEATHSIG). These are genuine syscalls — the
+# alternative would be shelling out to `kill`, which is exactly the sort of
+# indirection this capability exists to avoid.
+nix = { version = "0.31", features = ["process", "signal", "sched", "mount"] }
+# Slice 15 (hard sandbox). Landlock (landlock_create_ruleset/add_rule/
+# restrict_self) has no wrapper in `nix`, and the sandbox applies namespaces
+# inside a `pre_exec` hook where only async-signal-safe raw calls are legal.
+# `libc` is already in the tree transitively via `nix`; naming it directly is
+# what lets the sandbox issue those syscalls without inventing FFI declarations
+# scattered through the module.
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+
+# The worker itself.
+[[bin]]
+name = "companyos-execution-runtime"
+path = "src/main.rs"
+
+# A REAL test-fixture process (Slice 13 §95/§96). It is a genuine executable
+# with genuine behaviours — it really sleeps, really spawns children, really
+# floods both pipes, really ignores SIGTERM — because a faked fixture would
+# prove nothing about the supervisor that drives it.
+#
+# It is structurally unreachable from production: `ProcessPolicy`'s production
+# executable allowlist never contains its alias. Only a test that explicitly
+# builds a policy with the fixture registered can name it.
+[[bin]]
+name = "companyos-process-fixture"
+path = "src/bin/process_fixture.rs"
+
+[build-dependencies]
+tonic-prost-build = "0.14"
+# The build host has no system protoc and no way to install one. This crate
+# ships Google's own prebuilt protoc binaries, so `cargo build` is
+# self-contained on any machine — no apt/brew/sudo step in the README.
+protoc-bin-vendored = "3"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }

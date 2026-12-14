@@ -1,0 +1,64 @@
+# Dependencies
+node_modules/
+.node_modules.lock
+
+# Build / framework output
+dist/
+build/
+.output/
+.vercel/
+.vinxi/
+.turbo/
+.tanstack/
+*.tsbuildinfo
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Local databases
+*.pglite/
+pgdata/
+*.pglite-data/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Rust execution runtime
+runtime-rs/target/
+runtime-rs/data/
+runtime-rs/**/data/
+
+# Logs & debug
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Test / coverage / QA artifacts
+coverage/
+.nyc_output/
+screenshots/
+playwright-report/
+test-results/
+
+# Editor & OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Agent / local tooling (not product source)
+.claude/
+.cursor/
+.grok/
+
+# Scratch
+*.tmp
+*.tmp.*
+qa-*-probe.tmp.mjs

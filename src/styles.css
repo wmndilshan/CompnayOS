@@ -1,0 +1,16 @@
+@import "tailwindcss";
+
+/* Cloudscape components (@cloudscape-design/global-styles) own all product
+ * chrome styling. Tailwind utility classes remain available for the few
+ * non-Cloudscape infrastructure surfaces (auth gate, error boundary) that
+ * render outside the app shell. */
+
+html,
+body,
+#app {
+  min-height: 100%;
+}
+
+body {
+  margin: 0;
+}
