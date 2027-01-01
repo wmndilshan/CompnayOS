@@ -43,15 +43,27 @@ const DENY: AuthorityDecision = { decision: "DENY", reason: "MISSING_CAPABILITY"
 
 describe("computeActionFingerprint", () => {
   it("is deterministic and order-independent over input keys", () => {
-    const a = computeActionFingerprint({ toolId: "git.commit", path: "src/x.ts", inputSummary: { message: "m", files: ["a"] }, agentRunId: "run_1", skillContextFingerprint: "fp1" });
-    const b = computeActionFingerprint({ toolId: "git.commit", path: "src/x.ts", inputSummary: { files: ["a"], message: "m" }, agentRunId: "run_1", skillContextFingerprint: "fp1" });
+    const a = computeActionFingerprint({ toolId: "git.commit", path: "src/x.ts", input: { message: "m", files: ["a"] }, agentRunId: "run_1", skillContextFingerprint: "fp1" });
+    const b = computeActionFingerprint({ toolId: "git.commit", path: "src/x.ts", input: { files: ["a"], message: "m" }, agentRunId: "run_1", skillContextFingerprint: "fp1" });
     assert.equal(a, b);
   });
 
   it("changes when the input materially changes", () => {
-    const a = computeActionFingerprint({ toolId: "git.commit", path: "src/x.ts", inputSummary: { files: ["a"] }, agentRunId: "run_1", skillContextFingerprint: "fp1" });
-    const b = computeActionFingerprint({ toolId: "git.commit", path: "src/x.ts", inputSummary: { files: ["a", "b"] }, agentRunId: "run_1", skillContextFingerprint: "fp1" });
+    const a = computeActionFingerprint({ toolId: "git.commit", path: "src/x.ts", input: { files: ["a"] }, agentRunId: "run_1", skillContextFingerprint: "fp1" });
+    const b = computeActionFingerprint({ toolId: "git.commit", path: "src/x.ts", input: { files: ["a", "b"] }, agentRunId: "run_1", skillContextFingerprint: "fp1" });
     assert.notEqual(a, b);
+  });
+});
+
+describe("computeActionFingerprint, whole input", () => {
+  const of = (input: Record<string, unknown>, path: string | null = null) => computeActionFingerprint({ toolId: "t", path, input, agentRunId: "r", skillContextFingerprint: null });
+  it("sees nested values, not their order", () => {
+    assert.equal(of({ a: { x: 1, y: [{ p: 1, q: 2 }] } }), of({ a: { y: [{ q: 2, p: 1 }], x: 1 } }));
+    assert.notEqual(of({ a: { x: 1 } }), of({ a: { x: 2 } }));
+  });
+  it("cannot be shifted between fields", () => {
+    assert.notEqual(of({}, "a::b"), of({ b: 1 }, "a"));
+    assert.notEqual(of({}, ""), of({}, null));
   });
 });
 

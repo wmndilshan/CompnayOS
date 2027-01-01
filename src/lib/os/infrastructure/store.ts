@@ -1,5 +1,6 @@
 import { getSql } from "@/lib/db";
 import { newId } from "../domain/ids.ts";
+import { authorityLevelOf } from "../domain/membership.ts";
 import type {
   AgentHealth,
   AgentHealthStatus,
@@ -41,17 +42,27 @@ import type {
 } from "../domain/runtime-types.ts";
 import type { SkillPackage, SkillRule } from "../domain/skills.ts";
 
+/** How each audited resource leads to its company. `$5` is the resource id. */
+const AUDIT_COMPANY: Record<string, string> = {
+  agent_run: "select a.company_id from agent_runs r join agents a on a.id = r.agent_id where r.id = $5",
+  tool_execution: "select a.company_id from tool_executions t join agents a on a.id = t.agent_id where t.id = $5",
+  approval_request: "select company_id from runtime_approval_requests where id = $5",
+  background_job: "select payload::jsonb->>'companyId' from runtime_jobs where id = $5",
+};
+
 /** Generic AuditPort implementation shared by every pglite*Store below —
  *  writes to the same `audit_events` table the org-store (real company/agent
  *  CRUD) uses, so the Audit page shows one unified, real trail regardless of
- *  which part of the app produced the event. `company_id` is left null here
- *  since most runtime events (AgentRun/ToolExecution/health/job lifecycle)
- *  aren't always resolved against a company at the point of writing — the
- *  resourceId is always a real row id, never fabricated. */
+ *  which part of the app produced the event. The company comes from the
+ *  resource, so each organization can be shown its own events and no others. */
 export async function audit(actor: string, action: string, resourceType: string, resourceId: string, summary: string): Promise<void> {
   const sql = await getSql();
-  await sql`insert into audit_events (id, company_id, actor_name, action, resource_type, resource_id, summary)
-    values (${newId("aud")}, ${null}, ${actor}, ${action}, ${resourceType}, ${resourceId}, ${summary})`;
+  const companyOf = AUDIT_COMPANY[resourceType] ?? "null";
+  await sql.query(
+    `insert into audit_events (id, company_id, actor_name, action, resource_type, resource_id, summary)
+     values ($1, coalesce((${companyOf}), (select company_id from agents where id = $2), (select company_id from actors where id = $2)), $2, $3, $4, $5, $6)`,
+    [newId("aud"), actor, action, resourceType, resourceId, summary],
+  );
 }
 
 /** AgentRun persistence — the runtime's one authoritative read/write path
@@ -199,6 +210,11 @@ export async function saveAgentRun(run: AgentRun): Promise<void> {
     where id = ${run.id}`;
 }
 
+export async function saveAgentRunStep(run: AgentRun): Promise<void> {
+  const sql = await getSql();
+  await sql`update agent_runs set step = ${run.step}, current_action = ${run.currentAction}, updated_at = ${run.updatedAt} where id = ${run.id} and state = ${"EXECUTING"}`;
+}
+
 export async function loadAgentRun(id: string): Promise<AgentRun | null> {
   const sql = await getSql();
   const rows = await sql`select * from agent_runs where id = ${id}`;
@@ -229,14 +245,18 @@ export async function loadChildRuns(parentRunId: string): Promise<AgentRun[]> {
  *  filtering happens in the Watchdog/Supervisor, which already knows how to
  *  treat them as exempt; excluding them here would just move the same
  *  knowledge into a second place. */
+/** Leaves out runs with a session: the agent loop watches those itself, and two
+ *  recoveries of one run would do its work twice. */
 export async function listActiveAgentRuns(limit: number, afterId: string | null): Promise<AgentRun[]> {
   const sql = await getSql();
   const rows = afterId
     ? await sql`select * from agent_runs
         where state not in ('COMPLETED', 'FAILED', 'CANCELLED') and id > ${afterId}
+          and not exists (select 1 from agent_sessions s where s.run_id = agent_runs.id)
         order by id asc limit ${limit}`
     : await sql`select * from agent_runs
         where state not in ('COMPLETED', 'FAILED', 'CANCELLED')
+          and not exists (select 1 from agent_sessions s where s.run_id = agent_runs.id)
         order by id asc limit ${limit}`;
   return rows.map(mapAgentRun);
 }
@@ -263,6 +283,7 @@ export async function saveToolExecution(exec: ToolExecution): Promise<void> {
   const sql = await getSql();
   await sql`update tool_executions set
       state = ${exec.state},
+      risk = ${exec.risk},
       approval_id = ${exec.approvalId},
       result = ${exec.result ? toJson(exec.result) : null},
       failure_code = ${exec.failureCode},
@@ -306,6 +327,7 @@ export const pgliteRuntimeStore: RuntimeStorePort = {
 export const pgliteToolExecutionStore: ToolExecutionStorePort = {
   loadAgentRun,
   saveAgentRun,
+  saveAgentRunStep,
   loadAgentIdentity,
   insertToolExecution,
   saveToolExecution,
@@ -500,26 +522,33 @@ async function loadAgentOrgActor(id: string): Promise<OrganizationalActor | null
   return rows[0] ? mapOrganizationalActor(rows[0] as OrgActorRow) : null;
 }
 
-/** A human actor has no agents row — model it straight from `actors`, with no
- *  team/department/manager (Phase D Slice 4.5 §30: owners/admins typically sit
- *  outside the normal reporting chain; broader authority comes from explicit
- *  policy grants, not from an implicit bypass). */
-async function loadHumanOrgActor(id: string): Promise<OrganizationalActor | null> {
-  const sql = await getSql();
-  const rows = await sql`select id, company_id, type, name from actors where id = ${id} and type = ${"human"}`;
-  const row = rows[0];
-  if (!row) return null;
+/** A human actor has no agents row and sits outside the reporting chain. Its
+ *  authority is its user's membership in the organization that owns the company:
+ *  no user or no membership means none. */
+const HUMAN_ORG_ACTORS = `select a.id, a.company_id, a.name, m.role
+  from actors a
+  join companies c on c.id = a.company_id
+  left join organization_members m on m.organization_id = c.organization_id and m.user_id = a.user_id
+  where a.type = 'human'`;
+
+function mapHumanOrgActor(row: Row): OrganizationalActor {
   return {
     id: str(row.id),
     companyId: str(row.company_id),
     type: "human",
     name: str(row.name),
-    role: "Human",
+    role: str(row.role, "none"),
     departmentId: null,
     teamId: null,
     managerId: null,
-    authorityLevel: defaultAuthorityLevelForRole("owner"),
+    authorityLevel: authorityLevelOf(row.role),
   };
+}
+
+async function loadHumanOrgActor(id: string): Promise<OrganizationalActor | null> {
+  const sql = await getSql();
+  const rows = await sql.query<Row>(`${HUMAN_ORG_ACTORS} and a.id = $1`, [id]);
+  return rows[0] ? mapHumanOrgActor(rows[0]) : null;
 }
 
 export async function loadOrgActor(id: string): Promise<OrganizationalActor | null> {
@@ -533,20 +562,9 @@ export async function listOrgActorsForCompany(companyId: string): Promise<Organi
     from agents a
     left join teams t on t.id = a.team_id
     where a.company_id = ${companyId}`;
-  const humanRows = await sql`select id, company_id, type, name from actors where company_id = ${companyId} and type = ${"human"}`;
+  const humanRows = await sql.query<Row>(`${HUMAN_ORG_ACTORS} and a.company_id = $1`, [companyId]);
   const agents = agentRows.map((r) => mapOrganizationalActor(r as OrgActorRow));
-  const humans: OrganizationalActor[] = humanRows.map((r) => ({
-    id: str(r.id),
-    companyId: str(r.company_id),
-    type: "human",
-    name: str(r.name),
-    role: "Human",
-    departmentId: null,
-    teamId: null,
-    managerId: null,
-    authorityLevel: defaultAuthorityLevelForRole("owner"),
-  }));
-  return [...agents, ...humans];
+  return [...agents, ...humanRows.map(mapHumanOrgActor)];
 }
 
 export const pgliteHierarchyStore: HierarchyStorePort = {
@@ -726,7 +744,21 @@ export async function loadSkillResolutionContext(run: AgentRun): Promise<{ compa
       }
     }
   }
+  if (!repositoryId) {
+    const work = await sql`select r.id, r.project_id from agent_sessions s join repositories r on r.id = s.repository_id where s.run_id = ${run.id}`;
+    if (work[0]) [projectId, repositoryId] = [str(work[0].project_id), str(work[0].id)];
+  }
   return { companyId, projectId, repositoryId, agentId: run.agentId };
+}
+
+/** Agents who could take over from another: same company, same role, available. */
+export async function loadReplacementCandidates(input: { previousAgentId: string }): Promise<{ id: string; role: string; companyId: string; recentFailures: number }[]> {
+  const sql = await getSql();
+  const rows = await sql`select a.id, a.role, a.company_id,
+      (select count(*) from agent_runs r where r.agent_id = a.id and r.state = 'FAILED' and r.completed_at > now() - interval '1 day') as failures
+    from agents a join agents p on p.id = ${input.previousAgentId} and p.company_id = a.company_id and lower(p.role) = lower(a.role)
+    where a.id <> p.id and a.status <> 'unavailable'`;
+  return rows.map((r) => ({ id: str(r.id), role: str(r.role), companyId: str(r.company_id), recentFailures: Number(r.failures) }));
 }
 
 export const pgliteSkillRuntimeStore: SkillRuntimeStorePort = {

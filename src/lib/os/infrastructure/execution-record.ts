@@ -108,6 +108,11 @@ export const CAPABILITY_IDEMPOTENCY: Record<ExecutionKind, IdempotencyClass> = {
   // `git apply --check` reports whether a patch would apply and writes
   // nothing. There is deliberately no `git.patch.apply` at any class.
   "git.patch.validate": "PURE",
+  "git.branch.create": "NON_IDEMPOTENT",
+
+  // Reads the workspace; its index is a disposable cache outside it.
+  "code.query": "PURE",
+  "code.edit": "NON_IDEMPOTENT",
 
   "test.delay": "PURE",
 };

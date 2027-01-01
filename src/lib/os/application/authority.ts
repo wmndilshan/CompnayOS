@@ -43,6 +43,9 @@ const DEFAULT_ALLOWED_RELATIONSHIPS: ReadonlySet<OrgRelationship> = new Set([
   "cross-department",
 ]);
 
+/** The Human Authority Root: an organization owner. */
+const OWNER_LEVEL = 50;
+
 const POLICY_LEVEL_ORDER: readonly AuthorityPolicyLevel[] = ["company", "department", "team", "role", "actor"];
 
 function explanation(actor: OrganizationalActor, target: OrganizationalActor, relationship: OrgRelationship): AuthorityDecisionExplanation {
@@ -156,6 +159,12 @@ function evaluateStructuralDefault(
   explain: AuthorityDecisionExplanation,
 ): AuthorityDecision {
   if (relationship === "self") {
+    return { decision: "ALLOW", source: [], explanation: explain };
+  }
+
+  // People stand outside the reporting chain, so no relationship above covers
+  // them. A member directs agents below their own level; the owner directs all.
+  if (actor.type === "human" && (actor.authorityLevel >= OWNER_LEVEL || (actor.authorityLevel > 0 && target.type === "agent" && actor.authorityLevel > target.authorityLevel))) {
     return { decision: "ALLOW", source: [], explanation: explain };
   }
 

@@ -55,11 +55,12 @@ export function maskSecret(plain: string): string {
   return `••••${last4Of(plain)}`;
 }
 
-export function sealFields(fields: SecretFields, wrappingKey: Buffer): SealedCredential {
+/** `owner` names the row a secret belongs to. Moved to another row, it no longer opens. */
+export function sealFields(fields: SecretFields, wrappingKey: Buffer, owner = ""): SealedCredential {
   const names = Object.keys(fields).filter((k) => fields[k] != null && String(fields[k]).length > 0);
   const payload = JSON.stringify(fields);
   const iv = randomBytes(12);
-  const cipher = createCipheriv(ALGO, wrappingKey, iv);
+  const cipher = createCipheriv(ALGO, wrappingKey, iv).setAAD(Buffer.from(owner));
   const enc = Buffer.concat([cipher.update(payload, "utf8"), cipher.final()]);
   const tag = cipher.getAuthTag();
   const representative = fields.apiKey ?? fields.token ?? fields.password ?? fields.secret ?? Object.values(fields)[0] ?? "";
@@ -72,8 +73,8 @@ export function sealFields(fields: SecretFields, wrappingKey: Buffer): SealedCre
   };
 }
 
-export function openFields(sealed: Pick<SealedCredential, "ciphertext" | "iv" | "tag">, wrappingKey: Buffer): SecretFields {
-  const decipher = createDecipheriv(ALGO, wrappingKey, Buffer.from(sealed.iv, "base64"));
+export function openFields(sealed: Pick<SealedCredential, "ciphertext" | "iv" | "tag">, wrappingKey: Buffer, owner = ""): SecretFields {
+  const decipher = createDecipheriv(ALGO, wrappingKey, Buffer.from(sealed.iv, "base64")).setAAD(Buffer.from(owner));
   decipher.setAuthTag(Buffer.from(sealed.tag, "base64"));
   const plain = Buffer.concat([decipher.update(Buffer.from(sealed.ciphertext, "base64")), decipher.final()]).toString("utf8");
   const parsed = JSON.parse(plain) as SecretFields;

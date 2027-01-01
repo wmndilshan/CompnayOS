@@ -1,21 +1,27 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ContentLayout, Header, SpaceBetween, Container, ColumnLayout, Box, Button, Table, StatusIndicator } from "@cloudscape-design/components";
-import { getAgentRun, postCancelAgentRun, postPauseAgentRun } from "@/lib/os/fns";
+import { RunWork } from "@/components/run-work";
+import { getAgentRun, postCancelAgentRun, postPauseAgentRun, postTakeOverAgentRun } from "@/lib/os/fns";
 
-export const Route = createFileRoute("/_console/runs/$runId")({ component: RunDetailPage });
+export const Route = createFileRoute("/_console/runs_/$runId")({ component: RunDetailPage });
 
 function RunDetailPage() {
   const { runId } = Route.useParams();
   const qc = useQueryClient();
-  const q = useQuery({ queryKey: ["agent-run", runId], queryFn: () => getAgentRun({ data: { id: runId } }) });
+  const q = useQuery({ queryKey: ["agent-run", runId], queryFn: () => getAgentRun({ data: { id: runId } }), refetchInterval: 2000 });
 
   const cancel = useMutation({
-    mutationFn: () => postCancelAgentRun({ data: { runId, requestedBy: "human.operator", reason: "Cancelled from console" } }),
+    mutationFn: () => postCancelAgentRun({ data: { runId, reason: "Cancelled from console" } }),
     onSuccess: async () => qc.invalidateQueries({ queryKey: ["agent-run", runId] }),
   });
   const pause = useMutation({
-    mutationFn: () => postPauseAgentRun({ data: { runId, requestedBy: "human.operator", reason: "Paused from console" } }),
+    mutationFn: () => postPauseAgentRun({ data: { runId, reason: "Paused from console" } }),
+    onSuccess: async () => qc.invalidateQueries({ queryKey: ["agent-run", runId] }),
+  });
+
+  const takeOver = useMutation({
+    mutationFn: () => postTakeOverAgentRun({ data: { runId, reason: "Taken over from console" } }),
     onSuccess: async () => qc.invalidateQueries({ queryKey: ["agent-run", runId] }),
   });
 
@@ -31,6 +37,7 @@ function RunDetailPage() {
           actions={
             <SpaceBetween direction="horizontal" size="xs">
               <Button loading={pause.isPending} disabled={terminal} onClick={() => pause.mutate()}>Request pause</Button>
+              <Button loading={takeOver.isPending} disabled={terminal} onClick={() => takeOver.mutate()}>Take over</Button>
               <Button loading={cancel.isPending} disabled={terminal} onClick={() => cancel.mutate()}>Request cancel</Button>
             </SpaceBetween>
           }
@@ -40,6 +47,7 @@ function RunDetailPage() {
       }
     >
       <SpaceBetween size="l">
+        {run ? <RunWork run={run} /> : null}
         <Container header={<Header variant="h2">State</Header>}>
           <ColumnLayout columns={4} variant="text-grid">
             <Box>

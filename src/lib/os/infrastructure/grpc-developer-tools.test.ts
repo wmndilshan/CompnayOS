@@ -18,7 +18,8 @@ import {
 } from "../application/developer-tool-runtime.ts";
 import type { DeveloperToolId, DeveloperToolResult, RepositoryToolCommand, RepositoryToolConfigPort } from "../application/developer-tools.ts";
 import { GrpcRustExecutionAdapter } from "./grpc-execution-adapter.ts";
-import type { AuditPort, RuntimeToolContext } from "../domain/runtime-types.ts";
+import { pidsWithArgument, waitForPids } from "./process-test-support.ts";
+import type { AuditPort, RuntimeToolContext, ToolEvent } from "../domain/runtime-types.ts";
 
 /* ---------------------------------------------------------------------------
  * Slice 16 END TO END, against the REAL Rust worker and the REAL kernel.
@@ -199,7 +200,7 @@ async function startWorker(listenPort: number, capacity = 20): Promise<ChildProc
 }
 
 async function killWorker(child: ChildProcess | null): Promise<void> {
-  if (!child || child.exitCode !== null) return;
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
   const exited = new Promise<void>((r) => child.once("exit", () => r()));
   child.kill("SIGKILL");
   await exited;
@@ -380,6 +381,10 @@ after(async () => {
   await rm(base, { recursive: true, force: true });
 });
 
+/** These really exhaust memory and pids. Running them on a desktop ended the
+ *  login session (2026-12-31), so they run only in a disposable VM. */
+const SKIP_HOST_STRESS = process.env.COMPANYOS_HOST_STRESS_TESTS !== "1" && "host stress test: set COMPANYOS_HOST_STRESS_TESTS=1 in a disposable VM";
+
 function requireBinary(t: { skip: (reason?: string) => void }): boolean {
   if (binaryAvailable) return true;
   t.skip(`Rust worker binary not built at ${BINARY} — run: cargo build --release --manifest-path runtime-rs/Cargo.toml`);
@@ -492,7 +497,7 @@ describe("lint.run against a real sandboxed process", () => {
 /* --- §41: the multi-vector sandbox proof, THROUGH THE TOOL LAYER -------- */
 
 describe("a malicious test suite is blocked on every vector at once (§41)", () => {
-  it("host secrets, the main repo, other worktrees, the network and fork storms are ALL denied, while the legitimate test still passes", async (t) => {
+  it("host secrets, the main repo, other worktrees, the network and fork storms are ALL denied, while the legitimate test still passes", { skip: SKIP_HOST_STRESS }, async (t) => {
     if (!requireBinary(t)) return;
     // A neighbour to try to attack.
     createWorkspace("ws-victim", "run-victim");
@@ -621,7 +626,7 @@ module.exports = {};
 /* --- §42/§43/§44: real resource enforcement ---------------------------- */
 
 describe("real, kernel-enforced resource limits", () => {
-  it("a memory-exhausting test is really killed by the cgroup, and the worker survives (§42)", async (t) => {
+  it("a memory-exhausting test is really killed by the cgroup, and the worker survives (§42)", { skip: SKIP_HOST_STRESS }, async (t) => {
     if (!requireBinary(t)) return;
     createWorkspace("ws-oom", "run-oom");
     // A real allocation loop. The TEST profile's memory.max is 2 GiB, so this
@@ -667,7 +672,7 @@ for (;;) {
     assert.equal((await runtime.health()).ready, true, "the worker must still be serving");
   });
 
-  it("a fork-bomb-shaped test hits real pids.max and the worker survives (§43)", async (t) => {
+  it("a fork-bomb-shaped test hits real pids.max and the worker survives (§43)", { skip: SKIP_HOST_STRESS }, async (t) => {
     if (!requireBinary(t)) return;
     createWorkspace("ws-forkbomb", "run-forkbomb");
     // Children that STAY ALIVE, so the concurrent task count really rises
@@ -702,10 +707,13 @@ process.exit(0);
     if (!requireBinary(t)) return;
     createWorkspace("ws-spin", "run-spin");
     // Spawns a real child, then spins forever. Both must be gone afterwards.
+    // The sandbox has its own pid namespace, so the pid it records means nothing
+    // out here: the child is found by this marker in its command line instead.
+    const marker = `spin-child-${process.pid}-${Date.now()}`;
     await writeIn("ws-spin", "cases.js", `
 const cp = require("node:child_process");
 const fs = require("node:fs");
-const child = cp.spawn(process.execPath, ["-e", "setInterval(()=>{}, 1000)"], { stdio: "ignore" });
+const child = cp.spawn(process.execPath, ["-e", "setInterval(()=>{}, 1000)", "${marker}"], { stdio: "ignore" });
 fs.writeFileSync("child.pid", String(child.pid));
 for (;;) {}
 `);
@@ -714,13 +722,15 @@ for (;;) {}
     // own 600s ceiling is far longer, so the EXECUTION deadline is what bites —
     // which is exactly the MIN(deadline, spec timeout) rule (§24).
     const started = Date.now();
-    const outcome = await runtime.execute({
+    const execution = runtime.execute({
       executionId: "job:tex-spin:1",
       kind: "process.exec",
       workspaceId: WORKTREE_ROOT_WORKSPACE_ID,
       payload: { program: "node", args: ["cases.js"], workingDirectory: "ws-spin", sandboxProfile: "TEST", timeoutMs: 3000 },
       timeoutMs: 8000,
     });
+    const seen = waitForPids(marker, 1, 3_000).catch(() => []);
+    const [outcome, [pid]] = await Promise.all([execution, seen]);
     config.set({ repositoryId: "repo-1", toolId: "test.run", program: "node", args: ["run-tests.js"], enabled: true });
 
     assert.equal(outcome.status, "TIMED_OUT");
@@ -728,10 +738,7 @@ for (;;) {}
 
     // The grandchild must be gone — killpg terminated the whole GROUP, not
     // just the immediate child.
-    const pidFile = join(worktreeRoot, "ws-spin", "child.pid");
-    assert.equal(await exists(pidFile), true, "the fixture must really have spawned a child");
-    const pid = Number((await readFile(pidFile, "utf8")).trim());
-    assert.ok(Number.isInteger(pid) && pid > 1, `a real pid was recorded: ${pid}`);
+    assert.ok(pid !== undefined, "the fixture's child must really have been seen running");
     assert.equal(
       await waitUntilDead(pid, 15_000),
       true,
@@ -801,6 +808,70 @@ setInterval(() => {}, 1000);
   });
 });
 
+/* --- live output --------------------------------------------------------- */
+
+describe("live output of a real sandboxed process", () => {
+  const live = (id: string, args: string[]) => {
+    createWorkspace(`ws-${id}`, `run-${id}`);
+    config.set({ repositoryId: `repo-${id}`, toolId: "test.run", program: "node", args, enabled: true });
+    workspaces.rows.get(`run-${id}`)!.repositoryId = `repo-${id}`;
+  };
+
+  it("reports a failure while the suite still runs, and stopping there kills the process", async (t) => {
+    if (!requireBinary(t)) return;
+    const marker = `live-stop-${process.pid}`;
+    live("live-stop", ["slow.js", marker]);
+    await writeIn("ws-live-stop", "slow.js", 'console.log("\\u2714 first (1ms)\\n\\u2716 second (2ms)");\nsetTimeout(() => console.log("never"), 60_000);\n');
+    const adapter = createDeveloperToolAdapter("test.run", deps);
+    const events: ToolEvent[] = [];
+    let runningWhenTold = 0;
+    const started = Date.now();
+    const outcome = await adapter.execute(
+      {
+        ...context("run-live-stop", "tex-live-stop"),
+        onEvent: (event) => {
+          events.push(event);
+          if (event.type !== "diagnostic") return;
+          void pidsWithArgument(marker).then(async (pids) => {
+            runningWhenTold = pids.length;
+            await adapter.cancel?.(event.toolExecutionId);
+          });
+        },
+      },
+      {},
+    );
+    assert.equal(outcome.status, "failed");
+    assert.ok(Date.now() - started < 30_000, "did not wait for the sleeping suite");
+    assert.ok(runningWhenTold > 0, "the event came before the process ended");
+    assert.deepEqual(await pidsWithArgument(marker), []);
+    assert.deepEqual(events.find((e) => e.type === "diagnostic")?.diagnostic, { severity: "error", message: "Test failed", code: "second" });
+    assert.ok(!events.some((e) => e.text === "never"));
+  });
+
+  it("delivers all lines in order, and the result says the same without a listener", async (t) => {
+    if (!requireBinary(t)) return;
+    live("live-all", ["many.js"]);
+    await writeIn("ws-live-all", "many.js", 'for (let i = 0; i < 20000; i++) console.log("line number " + i);\nconsole.error("src/a.ts(3,5): error TS2322: wrong type");\nprocess.exitCode = 1;\n');
+    const lines: string[] = [];
+    const outcome = await createDeveloperToolAdapter("test.run", deps).execute(
+      { ...context("run-live-all", "tex-live-all"), onEvent: (e) => void (e.type === "line" && String(e.text).startsWith("line number") && lines.push(String(e.text))) },
+      {},
+    );
+    assert.equal(lines.length, 20_000);
+    assert.equal(lines.at(-1), "line number 19999");
+    const result = outcome.output as unknown as DeveloperToolResult;
+    assert.match(result.findings, /src\/a\.ts:3:5: error TS2322: wrong type/);
+    // The end of a long log survives, which is where failures are.
+    assert.match(result.stdoutExcerpt, /line number 19999/);
+
+    // The same call again replays the stored result and does not hang on output.
+    const again = Date.now();
+    const replay = await createDeveloperToolAdapter("test.run", deps).execute({ ...context("run-live-all", "tex-live-all"), onEvent: () => {} }, {});
+    assert.deepEqual(replay.output, outcome.output);
+    assert.ok(Date.now() - again < 1_000);
+  });
+});
+
 /* --- §30: lost response, through the tool layer ------------------------ */
 
 describe("lost response and durable replay (§30)", () => {
@@ -862,6 +933,11 @@ describe("unknown outcome is never auto re-run (§31)", () => {
         await new Promise((r) => setTimeout(r, 100));
       }
     };
+    // Also when an assertion fails: a live worker keeps the test process open.
+    t.after(async () => {
+      client.close();
+      await killWorker(victim);
+    });
     await ready();
 
     const ws = createWorkspace("ws-unknown", "run-unknown");

@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import * as grpc from "@grpc/grpc-js";
 import * as protoLoader from "@grpc/proto-loader";
 import { after, before, describe, it } from "node:test";
+import { workerClientOptions } from "./worker-token.ts";
 import { GrpcRustExecutionAdapter } from "./grpc-execution-adapter.ts";
 import { EXECUTION_PROTOCOL_VERSION } from "../ports/execution-runtime.ts";
 import type {
@@ -95,13 +96,14 @@ function rawClient(address: string): RawClient {
   const pkg = grpc.loadPackageDefinition(definition) as unknown as {
     companyos: {
       execution: {
-        v1: { ExecutionRuntime: new (a: string, c: grpc.ChannelCredentials) => RawClient };
+        v1: { ExecutionRuntime: new (a: string, c: grpc.ChannelCredentials, o?: Partial<grpc.ClientOptions>) => RawClient };
       };
     };
   };
   return new pkg.companyos.execution.v1.ExecutionRuntime(
     address,
     grpc.credentials.createInsecure(),
+    workerClientOptions(address),
   );
 }
 

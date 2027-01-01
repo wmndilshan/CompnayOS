@@ -49,12 +49,16 @@ export const FAILURE_REASONS = [
   "VALIDATION_FAILED",
   "CANCELLED_BY_USER",
   "WORKSPACE_CONFLICT",
+  "BUDGET_EXHAUSTED",
+  "NO_PROGRESS",
+  "NEEDS_HUMAN",
+  "MODEL_UNAVAILABLE",
 ] as const;
 export type FailureReason = (typeof FAILURE_REASONS)[number];
 
 /** Reasons an AgentRun can be in BLOCKED. Distinct from FailureReason: blocked is not
  *  terminal and is expected to resolve back into a running state. */
-export type BlockedReason = "SKILL_CONFLICT" | "WORKSPACE_CONFLICT" | "CONTEXT_RESOLUTION_FAILED";
+export type BlockedReason = "SKILL_CONFLICT" | "WORKSPACE_CONFLICT" | "CONTEXT_RESOLUTION_FAILED" | "BUDGET_EXHAUSTED" | "NO_PROGRESS" | "NEEDS_HUMAN" | "MODEL_UNAVAILABLE";
 
 export interface AgentRun {
   id: string;
@@ -222,6 +226,8 @@ export interface RuntimeStorePort extends AuditPort {
 export interface ToolExecutionStorePort extends AuditPort {
   loadAgentRun(id: string): Promise<AgentRun | null>;
   saveAgentRun(run: AgentRun): Promise<void>;
+  /** Saves only the step and the current action, and only while EXECUTING. */
+  saveAgentRunStep?(run: AgentRun): Promise<void>;
   loadAgentIdentity(agentId: string): Promise<AgentIdentity | null>;
   insertToolExecution(exec: ToolExecution): Promise<void>;
   saveToolExecution(exec: ToolExecution): Promise<void>;
@@ -254,6 +260,19 @@ export interface RuntimeToolContext {
    *  adapters and tests predating Slice 16 keep compiling unchanged; the
    *  developer-tool adapter requires it and fails closed without it. */
   toolExecutionId?: string;
+  /** Why this agent may not use the tool on a path, or null when it may. For a
+   *  tool whose paths are inside its input or found while it runs. */
+  authorizePath?: (path: string) => string | null;
+  /** Hears what a tool that runs a program reports before it is done. */
+  onEvent?: (event: ToolEvent) => void;
+}
+
+/** Shaped by `application/diagnostics.ts`; text is already redacted. */
+export interface ToolEvent {
+  /** Enough to cancel the tool from inside the listener. */
+  toolExecutionId: string;
+  type: "line" | "diagnostic" | "tests" | "dropped";
+  [detail: string]: unknown;
 }
 
 export interface RuntimeToolResult {

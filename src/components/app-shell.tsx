@@ -1,6 +1,8 @@
 import { useState, type ReactNode } from "react";
 import { AppLayout, SideNavigation, TopNavigation } from "@cloudscape-design/components";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
+import { signOut } from "@/lib/auth/client";
+import { useCurrentUser } from "@/lib/auth/use-current-user";
 
 /** Real app shell — Cloudscape AppLayout + TopNavigation + SideNavigation.
  *  Every nav entry below points to a page backed by genuine PGLite/Neon data
@@ -17,6 +19,7 @@ const NAV_ITEMS = [
       { type: "link" as const, text: "Departments", href: "/departments" },
       { type: "link" as const, text: "Teams", href: "/teams" },
       { type: "link" as const, text: "Agents", href: "/agents" },
+      { type: "link" as const, text: "Repositories", href: "/repositories" },
     ],
   },
   {
@@ -36,6 +39,7 @@ const NAV_ITEMS = [
     items: [
       { type: "link" as const, text: "Model providers", href: "/settings/providers" },
       { type: "link" as const, text: "Credentials", href: "/settings/credentials" },
+      { type: "link" as const, text: "Members", href: "/settings/members" },
       { type: "link" as const, text: "Audit log", href: "/audit" },
     ],
   },
@@ -43,6 +47,7 @@ const NAV_ITEMS = [
 
 export function AppShell({ children }: { children: ReactNode }) {
   const [navOpen, setNavOpen] = useState(true);
+  const user = useCurrentUser();
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
 
@@ -50,7 +55,15 @@ export function AppShell({ children }: { children: ReactNode }) {
     <>
       <TopNavigation
         identity={{ href: "/", title: "Agentic Company OS", logo: { src: "/favicon.svg", alt: "Agentic Company OS" } }}
-        utilities={[]}
+        utilities={[
+          {
+            type: "menu-dropdown",
+            text: user?.displayName ?? user?.primaryEmail ?? "Account",
+            iconName: "user-profile",
+            items: [{ id: "sign-out", text: "Sign out" }],
+            onItemClick: () => void signOut("/login"),
+          },
+        ]}
       />
       <AppLayout
         navigationOpen={navOpen}

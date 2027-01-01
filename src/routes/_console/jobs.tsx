@@ -10,7 +10,7 @@ function JobsPage() {
   const counts = useQuery({ queryKey: ["job-counts"], queryFn: () => getJobCounts(), refetchInterval: 3000 });
   const jobs = useQuery({ queryKey: ["jobs"], queryFn: () => getJobs({ data: {} }), refetchInterval: 3000 });
   const cancel = useMutation({
-    mutationFn: (id: string) => postCancelJob({ data: { id, actor: "human.operator" } }),
+    mutationFn: (id: string) => postCancelJob({ data: { id } }),
     onSuccess: async () => {
       await qc.invalidateQueries({ queryKey: ["jobs"] });
       await qc.invalidateQueries({ queryKey: ["job-counts"] });

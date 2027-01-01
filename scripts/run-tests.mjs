@@ -15,7 +15,9 @@ const groups = [
       "src/lib/app-data/app-data.test.ts",
       "src/lib/auth/gate-identity.test.ts",
       "src/lib/auth/sign-in-gate.test.ts",
-      "src/lib/os/**/*.test.ts",
+      // The real suites only. src/lib/os/*.test.ts and runtime/*.test.ts are
+      // re-export shims, which would run every test here a second time.
+      "src/lib/os/{application,domain,infrastructure}/**/*.test.ts",
     ],
   },
 ];
