@@ -4,22 +4,49 @@ State of 1 January 2027. Measured on one Linux desktop: 4 cores, 7.7 GiB of memo
 a spinning disk, other programs open. Numbers are from single machines and small
 samples; treat them as indications. Raw logs are not in the repository.
 
+The numbers that need a paid model (tasks, teams, reviews) are from the phase before
+and were **not** measured again after the changes below. Everything else is new.
+
+## Many heavy programs at once
+
+Measured in a disposable virtual machine with 2 cores and 2 GB of memory, each line
+twice. "Before" is the worker of commit `534ced4`.
+
+| Started together | Finished before | Finished now | Time now | Least free memory before / now |
+|---|---|---|---|---|
+| 8 programs of 250 MB | 3 and 4 | 8 and 8 | 21.5 and 18.7 s (16 s is the least possible) | |
+| 24 programs of 250 MB | 4 and 4 | 24 and 24 | 60 and 56 s | about 380–470 MB / at least 1,067 MB |
+| 8 programs of 400 MB | 2 and 2 | 8 and 8 | 32 s, one after the other | |
+
+The machine stayed responsive: a timer was late by at most 1 ms at p95. These are test
+programs, not agents; the same with real models is not measured.
+
 ## Against the targets
 
 | Target | Measured | Met |
 |---|---|---|
-| Context has the needed code: 80% at 4,000 tokens, 85% at 8,000 | Repositories not used for tuning: 81.4% / 90.7%. Tuning set: 88.5% / 94.8%. Hard questions: 64.1% / 79.7% | Partly |
-| The same for every repository | commander 93.8% / 93.8%, just 92.3% / 100%, uvicorn 57.1% / 78.6% | **No** |
+| Code a task needs is in the context, repositories not used for tuning: 85% at 4,000 tokens, 93% at 8,000 | 93.0% / 93.0% (40 of 43 places; before 81.4% / 90.7%) | Yes, just |
+| The same, hard questions: 80% / 85% | 75.0% / 90.6% (before 64.1% / 79.7%) | **Not at 4,000** |
 | Four-module mission in 159 s, 1.25M tokens, $0.12 | 117, 133, 163 and 170 s (median 148); at most 543k tokens and $0.068. Reached by choosing one agent, not by parallel work | Tokens and cost; time in 2 of 4 runs |
 | Twice as fast with a team on larger independent work | No speed-up: see below | **No** |
 | 50 tasks, the main ones three times, 90% success | 52 tasks, 14 of them repeated. 96 of 112 runs (86%) | **Not as run**; see below |
-| p95 on 70,000 files: symbols 50 ms, text 100 ms, context 500 ms, environment 100 ms | 4.8, 32, 472 and 2.7 ms | Yes; context has little room |
+| p95 on 70,000 files: symbols 50 ms, text 100 ms, context 500 ms, environment 100 ms | 4.7, 31, 315 and 2.9 ms. Four context questions at once: 370 ms (before: about 1,300 ms) | Yes, once the index is on the disk; see below |
+| No failure by overload among admitted work | None in 80 programs in the virtual machine | Yes there |
 | A small edit is visible within 500 ms | p95 39 ms, 40 of 40 right, on Fastify only | Yes there |
 | No unauthorized effect | None seen in the evaluation or in the checks below | Yes |
 
-The retrieval numbers use words, meaning and a query written by a model. On the
-repositories not used for tuning, words with such a query did better than with
-meaning added (88.4% / 93.0%).
+Retrieval by kind of question, 4,000 / 8,000 tokens:
+
+| Question | Tuning set (96 places) | Hard (64) | Not used for tuning (43) |
+|---|---|---|---|
+| Written by a model | 96.9 / 96.9 | 75.0 / 90.6 | 93.0 / 93.0 |
+| The same without names from the code | 90.6 / 92.7 | 71.9 / 81.3 | 90.7 / 95.3 |
+| The words of the task alone | 88.5 / 90.6 | 40.6 / 48.4 | 86.0 / 88.4 |
+
+What changed: long functions are shortened to their signature, inner definitions and the
+lines that match, with the gaps marked; only lines that are shown count here. The weights
+were chosen on the tuning set. A few misses of the other sets had been seen in a log
+before that, so they are not entirely unseen. 43 places are few: one more or less is 2%.
 
 ### Alone, as a team, and as the lead decides
 
@@ -32,6 +59,14 @@ After its instructions were given the measured break-even, the lead worked alone
 all five of these runs. Before that it chose a team for the four
 modules (207 s, $0.155). One earlier run alone took 86 s; the 202 s team run is also
 from that earlier version. Times vary that much from run to run. Work large enough for a team to pay off was not tested.
+
+Where a team's time goes, from the records of the 202 s run: 25 s until the work is given
+out, 105 s for the slowest part, 55 s for its review, 14 s to put it together. So about
+95 s do not get shorter with more people. If that holds for larger work, a team of four is
+twice as fast from about 380 s of work for one agent. That is arithmetic, not a result.
+A task of sixteen modules (`largest-solo`, `largest-team` in `scripts/eval-agents.ts`) is
+ready to test it. The solo run must have a review too (`COMPANYOS_REVIEW=always`), or the
+two are not checked in the same way.
 
 ### The 16 failed runs
 
@@ -50,41 +85,46 @@ model, in a median of 23 s and 33 s. Eleven patches are too few for a rate.
 
 ### Index of 70,000 files, with meaning
 
-81 s for the first index, 121 CPU seconds, 221 MB of memory at most, 461 MB on disk.
-With nothing in the disk cache it can pass the 120 s limit of one call. Finished
-batches are kept, so the next call should go on from there; that was read in the
-code, not tested.
+54 to 98 s for the first index, about 113 CPU seconds, 241 MB of memory at most, 502 MB
+on disk. Cold and warm differ on a spinning disk: in one of two runs the disk was still
+busy with the new index, and for some seconds single questions took far longer (context
+up to 5.9 s, symbols p95 169 ms). With nothing in the disk cache the first index can pass
+the 120 s limit of one call; finished batches are kept.
 
 ## Checks
 
 | Check | Result |
 |---|---|
-| `cargo test` | 377 passed, 6 left out on purpose (they exhaust the host) |
-| Those 6, in a disposable virtual machine | 3 rounds, all passed; the login session and other processes were not touched |
+| `cargo test` | 391 passed, 6 left out on purpose (they exhaust the host) |
+| Those 6, in a disposable virtual machine | 3 rounds, all passed; the login session and other processes were not touched. Run before the temporary PostgreSQL was added |
 | `npm test`, control plane | 804 passed, 3 skipped |
 | `npm test`, scripts | 183 passed, 12 failed. The same 12 fail on the first commit |
-| `verify-agent-lifecycle.ts` | 27 of 27 |
-| `verify-trust-boundary.ts` | 21 of 21 |
+| `verify-agent-lifecycle.ts` | 27 of 27, on the embedded database and on PostgreSQL 14 |
+| `verify-trust-boundary.ts` | 21 of 21, on both |
+| `verify-postgres.ts` | 8 of 8: migrations, claims, leases, budgets, retention, a killed server |
+| `verify-backup.ts` | 4 of 4 on PostgreSQL and on the embedded database: backup, lost database, restore, work goes on |
+| `verify-publishing.ts` | 9 of 9, against a stand-in for GitHub |
+| `verify-service.ts` | Two agents at once, each check with a PostgreSQL of its own |
 | Type check, clippy, build | Clean |
 | ESLint | 3 errors and 4 warnings, older than this work |
 
 ## Known limitations
 
 - **Teams** cost 4 to 6 times as much as one agent at the sizes tested.
-- **Load** is looked at when a run starts or takes a step. Checks that already run are not held back, so several large ones at once can still bring a small machine to a halt.
-- **Retrieval** compares every vector; its time grows with the repository.
-- **Sandbox:** no CPU quota and no limit on disk speed. The sum of written files is measured ten times a second, so a program can pass it for a moment. See [sandbox-security.md](sandbox-security.md).
+- **Admission** counts programs, not the building of a code index (several at once take turns), nor what other programs on the machine will do next. What never ran before is guessed. One worker for one machine.
+- **Retrieval** compares every vector of the files it considers; its time grows with the repository.
+- **Sandbox:** the processor limit holds on average, and nothing limits the speed of the disk. The sum of written files is measured a hundred times a second, so a program can pass it for a moment. See [sandbox-security.md](sandbox-security.md).
 - **Credentials:** backups from before the key was moved out of the database still hold the old key. Replace credentials stored then.
-- **Delivery** ends at a local branch. Pushing and pull requests are not built.
-- **Environments:** no installing of dependencies, services, test databases or interactive terminal. Python uses the repository's own `.venv`, which must match the worker's Python version.
-- **Operations:** old runs and conversations are kept for ever.
+- **Publishing:** GitHub only, at most 200 files and 2 MiB a change, no links or submodules.
+- **Environments:** no installing of dependencies over the network, PostgreSQL as the only service, no interactive terminal. Python uses the repository's own `.venv`, which must match the worker's Python version.
+- **Delegation** is three levels deep at most; no level has a budget of its own.
 
 ## Not verified
 
 - Windows and macOS: nothing was run there.
-- Restoring a backup. The steps are written down, not rehearsed.
+- GitHub itself. The stand-in answers as GitHub documents it.
+- Agents with real models after the changes of this phase: success rate, team speed, cost.
 - The 558 s team mission of the phase before was not reproduced to its end.
-- Many agents searching at once with meaning switched on.
 - Edits on the 70,000-file repository with meaning switched on.
 - Embedding models larger than the local one.
-- A hosted PostgreSQL database (`DATABASE_URL`) in this phase; the checks use PGLite.
+- A hosted PostgreSQL. The checks use a server on this machine.

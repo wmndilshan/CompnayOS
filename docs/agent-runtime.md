@@ -27,9 +27,12 @@ Rust worker                        sandboxed, in the run's own git worktree
 - **Missions.** Each task is a run in its own worktree. Someone who was given a task can split it again, three levels deep at most, and never to someone who waits for it. A task of an agent who becomes unavailable goes to a colleague with the same role, together with the work so far.
 - **Reviews** are arranged by the runtime, not by the model. Every part of a mission is reviewed by someone who had no part in it, and enters the coordinator's worktree only with an approval of exactly those bytes. Work of a single agent needs the same when `patch-risk.ts` finds a reason in the patch itself: access control, stored data, delivery, dependencies, fewer tests, much code, or no checks. `COMPANYOS_REVIEW=always` asks for it every time. A changed patch needs a new review. A review that breaks off is given to someone else once; if nobody can do it, a person decides. A rejected part of a mission goes back to its author once by itself, with the findings; after that the coordinator decides.
 - **Knowledge.** An agent can propose a convention, a decision or a pitfall of the repository, with the evidence and the files it is about. A person confirms or retires it on the repositories page. Only confirmed entries are told to later runs, and an entry says so when one of its files has changed since. Nothing an agent proposes changes a policy, a skill or an authority rule.
-- **Load.** With less than 400 MiB of memory available, or a load above three per core, only one run goes on and the others wait.
+- **Load.** Programs wait for their place in the worker, which sets aside memory and cores before it starts one ([rust-execution-runtime.md §8](rust-execution-runtime.md)). A run has a priority (normal, urgent, first) that only changes the order. A run that could not get a place for ten minutes tries again later; that is not a failure of its work. The health page shows what the machine has promised and who waits.
 - **Outages.** While the execution worker does not answer, a run waits up to 90 seconds without calling a model, then goes on or is blocked for a person. On SIGTERM the app gives its runs back, so that the next process takes them at once.
-- **Delivery.** A person approves a patch, and then, as a separate step, can have it put on a local branch `companyos/<patch>`: one commit on the base that was checked, with the evidence in its message. No checkout and no existing branch is touched. The console says whether the repository has moved on and whether the change still fits, and has the text for a pull request.
+- **Delivery.** A person approves a patch, and then, as a separate step, can have it put on a local branch `companyos/<patch>`: one commit on the base that was checked, with the evidence in its message. No checkout and no existing branch is touched. The console says whether the repository has moved on and whether the change still fits.
+- **Publishing** (`publisher.ts`) is a third, separate decision, for repositories where someone who may govern has set a GitHub repository, a target branch and a stored token. It puts exactly the approved commit on GitHub: the commit is made again there, and no branch names it unless its id is the approved one. Then it opens one pull request. Every step looks first at what is there, so after a lost answer the same request finds the work and does not repeat it. A branch that holds anything else is left alone. Changes to workflows need a confirmation of their own, because GitHub may run them with the repository's secrets.
+- **Merging** is a fourth decision and off until someone allows it for the repository. It is refused while checks run or have failed, when a branch rule forbids it, and when the published branch no longer holds the approved commit. Having no checks at all and a target that moved on are warnings a person must accept one by one. Agents can do none of this.
+- **Old runs.** With `COMPANYOS_KEEP_DAYS` set, the conversations of runs that ended longer ago are deleted; the run, its patches, its cost and the audit events stay. Nothing is deleted without the setting.
 - **Models** are data (`model-catalogue.ts`, or `COMPANYOS_MODELS`): providers with an OpenAI-compatible API, prices, context sizes and routes by role and purpose.
 
 The driver needs a process that stays alive. On hosting that only runs while a
@@ -41,14 +44,31 @@ request is open, start the app somewhere else and set `COMPANYOS_AGENT_DRIVER=of
 | `scripts/eval-agents.ts` | Real models on real tasks, judged by tests the agents never see. Costs a little money. |
 | `scripts/eval-context.ts` | Whether the context tool returns the code that a task needs. |
 | `scripts/eval-reviews.ts` | Whether reviewers find planted defects and let sound patches through. |
+| `scripts/verify-publishing.ts` | Publishing and merging against a stand-in for GitHub that keeps a real repository. No proof of how GitHub itself behaves. |
+| `scripts/verify-service.ts` | Checks with a PostgreSQL of their own. |
+| `scripts/verify-postgres.ts`, `scripts/verify-backup.ts` | The control plane on a real PostgreSQL server; a backup, a lost database and the way back. |
+| `scripts/eval-overload.ts` | Many heavy programs at once. **Only in a disposable virtual machine.** |
 
-**Backup.** Stop the app and the worker, then copy `COMPANYOS_DATA_DIR` (or dump
-the database behind `DATABASE_URL`) and the worker's `EXECUTION_RUNTIME_STORE`
-together. Keep the credential key somewhere else: with both, a copy of the backup
-opens every stored credential, and without the key they must be entered again.
+## Backup and restore
 
-Not possible yet: pushing, opening and merging pull requests, installing
-dependencies, starting services such as a test database, and an interactive terminal.
+```bash
+node scripts/backup.mjs create  /backups/2027-01-01   # a new folder
+node scripts/backup.mjs check   /backups/2027-01-01   # every file against its checksum
+node scripts/backup.mjs restore /backups/2027-01-01   # only into an empty database
+```
+
+It takes the database the app uses (`DATABASE_URL` while the app runs, or
+`COMPANYOS_DATA_DIR` with the app stopped) and the worker's records, if
+`EXECUTION_RUNTIME_STORE` is set. After a restore everyone signs in again, and runs
+that were under way wait for a person, because nobody knows what they did after the
+backup was made.
+
+Not in it, on purpose: the **credential key** (keep it somewhere else; without it the
+stored credentials must be entered again) and the **git repositories**. Work in an
+agent's worktree that was not yet taken as a patch is in neither.
+
+Not possible yet: installing dependencies over the network, services other than
+PostgreSQL, code hosts other than GitHub, and an interactive terminal.
 
 ## History of the runtime
 

@@ -45,8 +45,9 @@ measurements come from the development host: Ubuntu 22.04 userspace, kernel
 | **User namespace** | **Yes** | No | **Yes** | Yes | `unshare` fails → sandbox refuses | Prerequisite for netns; grants no privilege (identity-mapped) |
 | **cgroup v2 `memory.max`** | **Yes** | No (delegated) | **Yes** | Yes | Write fails → sandbox refuses if requested | Hard memory ceiling, kernel OOM kill |
 | **cgroup v2 `pids.max`** | **Yes** | No (delegated) | **Yes** | Yes | Write fails → sandbox refuses if requested | Hard task ceiling, fork refused in kernel |
-| **cgroup v2 `cpu.max`** | **No** | **Yes** | **No** | — | N/A — field not exposed | *(not implemented)* |
-| **seccomp-BPF** | Yes (kernel) | No | Yes | Partially | — | *(deliberately not used — see §9)* |
+| **cgroup v2 `cpu.max`** | **No** | **Yes** | **No** | — | Not used | *(not needed: see the next row)* |
+| **cgroup v2 `cgroup.freeze` with `cpu.stat`** | **Yes** | No (in every group) | **Yes** | Yes | Files missing → sandbox refuses | Processor time of each sandbox and of all together, on average (§8.4) |
+| **seccomp-BPF** | Yes (kernel) | No | Yes | Yes | Filter not accepted → program does not start | Three calls only: `fallocate`, `io_uring_setup`, calls by foreign numbers (§9) |
 | **bubblewrap** | Yes, 0.6.1 | No | Yes | Yes | — | *(evaluated and rejected — see §4)* |
 
 ### 2.1 Landlock — the sysfs probe was misleading
@@ -83,10 +84,8 @@ enforce memory"* on a host that enforces it perfectly well one level up.
 `resources.rs::find_delegated_parent` continues past a writable-but-
 controllerless directory for exactly this reason.
 
-**Deployment consequence:** CPU quota would require a one-line root change
-(`Delegate=pids memory cpu` in a `user@.service` drop-in, plus a daemon reload).
-That is documented in §10 as a prerequisite, *not* silently assumed — and until
-it is made, no `cpuTimeMs` field exists to mislead anyone.
+**Consequence:** `cpu.max` is out of reach without root. Processor time is limited
+with two files every group has, `cpu.stat` and `cgroup.freeze` (§8.4).
 
 ---
 
@@ -246,8 +245,9 @@ Every "mitigated" row names the test that proves it. Tests are in
 | **Child-process escape (grandchildren surviving)** | **Mitigated** | `cancel_still_kills_the_whole_process_tree_inside_a_sandbox`, `timeout_still_...` — verified via the cgroup's own `cgroup.procs`, which cannot be raced by a forking process |
 | **Rust worker crash mid-effect** | **Mitigated** (unchanged semantics) | `EXECUTION_OUTCOME_UNKNOWN` is untouched by sandboxing; `process.exec` remains `NON_IDEMPOTENT`, so an orphaned `STARTED` record is never replayed |
 | **Sandbox unavailable → silent unsandboxed run** | **Mitigated** | `when_the_sandbox_cannot_be_established_the_process_never_runs`, `process_exec_refuses_with_sandbox_unavailable_and_never_runs_the_program` — marker file proves non-execution via side channel |
-| **CPU spin / CPU exhaustion** | **Partially mitigated** | The wall-clock timeout terminates the whole process tree (Slice 13, still proven under sandbox). There is **no CPU quota**: a spinning process consumes a core until its deadline. `cpu.max` needs root delegation — see §10 |
-| **Disk exhaustion inside the workspace** | **Mitigated, not absolutely** | `RLIMIT_FSIZE` bounds each file (kernel). The sum of an execution's writes is measured every 100 ms and ends it with `DISK_LIMIT_EXCEEDED` (`sandbox/disk.rs`); what is written between two looks is not prevented. Deleted files count while a process of the sandbox has them open; one that is only mapped is caught by the floor alone. Below 1 GiB of free space nothing starts or goes on. No `io.max`: a program can still slow the disk down |
+| **CPU spin / CPU exhaustion** | **Mitigated, on average** | Each sandbox and all together are held to their share of the cores (`sandbox/cpu.rs`, §8.4), and the deadline ends the process tree |
+| **Many heavy programs at once** | **Mitigated for what goes through admission** | Nothing starts before the memory and the cores it is expected to need are free (§8.4a). A program that needs more than any run before it is held by its own limit and the shared one. Building a code index is the worker's own work and not counted; several at once take turns |
+| **Disk exhaustion inside the workspace** | **Mitigated, not absolutely** | `RLIMIT_FSIZE` bounds each file (kernel). The sum of an execution's writes is measured every 10 ms and ends it with `DISK_LIMIT_EXCEEDED` (`sandbox/disk.rs`); what is written between two looks is not prevented. Taking space without writing it (`fallocate`) is refused by the kernel. Deleted files count while a process of the sandbox has them open; one that is only mapped is caught by the floor alone. Below 1 GiB of free space nothing starts or goes on. No `io.max`: a program can still slow the disk down |
 | **Local information disclosure via `/proc`** | **Partially mitigated** | `/proc` is granted read-only because the loader and every runtime require `/proc/self`, and Landlock cannot scope a rule to `/proc/self` alone. Other same-uid processes' `/proc/<pid>` entries therefore remain readable. The sandbox's PID namespace stops it signalling them, not seeing them — see §9 |
 | **Side channels (timing, cache, speculative)** | **Not mitigated** | Out of scope. Nothing here defends against a co-resident attacker measuring shared hardware |
 | **Kernel vulnerability (LSM/namespace/cgroup escape)** | **Not mitigated** | A kernel bug in Landlock, user namespaces or cgroups defeats this design. Unprivileged user namespaces have themselves historically been an escalation surface; the identity mapping (§8) limits but does not eliminate that |
@@ -299,12 +299,23 @@ egress, and an unused permission path with no test behind it is a security
 surface for nothing. The **type cannot express permission** — when a real caller
 needs it, it arrives with its own allowlist design.
 
-### 8.4 No `cpuTimeMs` field
+### 8.4 Processor time without the `cpu` controller
 
-The `cpu` controller is not delegated (§2.2). Rather than expose a field a poller
-would have to fake, the field does not exist. This follows the discipline already
-set in Slices 9 and 13, where `resourceLimits` and `peakMemoryBytes` were kept
-out of the contract for the same reason.
+One thread of the worker looks at every sandbox each 5 ms. It reads the time the
+kernel has counted (`cpu.stat`) and stops the whole group (`cgroup.freeze`) while
+it is ahead of its share. The program cannot refuse or read past either
+(`sandbox/cpu.rs`).
+
+- All sandboxes together get the machine's cores less one half, or `EXECUTION_RUNTIME_CPU_CORES`. They share it by what each one wants.
+- One sandbox gets two cores at most; under `TEST` it may use all that is there.
+- The limit holds **on average**. Between two looks a group can get ahead by what the cores do in 5 ms; it pays that back at once.
+- If the worker dies, its sandboxes die with it. If the two files cannot be used, the sandbox is refused.
+
+### 8.4a What the machine has promised
+
+A limit for each sandbox does not help when ten of them together need more than
+there is. Every program an agent starts therefore asks for its place first
+(`admission.rs`): see [rust-execution-runtime.md §8](rust-execution-runtime.md).
 
 ### 8.5 `HOME` and `TMPDIR` of its own
 
@@ -320,6 +331,12 @@ Git gets neither. It runs with a complete environment in which `HOME` is absent.
 Test suites start a server and talk to it. The sandbox's own `lo` is up for that;
 it is not the host's, and there is still no route to anywhere else. `/etc/hosts`
 shows one line, `127.0.0.1 localhost`; the host's file stays hidden.
+
+A check can have a PostgreSQL of its own (`capabilities/service.rs`). It runs inside
+the check's sandbox, on that `lo`, with the check's memory, time and disk, and is
+gone with it. Nobody outside can reach it, and the host's PostgreSQL cannot be
+reached from inside, though both use port 5432. `/etc/passwd` then shows one made-up
+user, because `initdb` needs a name; the host's file stays hidden.
 
 A worktree holds tracked files only. If its registered repository has an installed
 `node_modules`, the sandbox shows it in the worktree, read-only, in a mount
@@ -355,11 +372,12 @@ sandbox, and it is why the test fixture uses `argv[0]`.
 
 ## 9. Deliberately not implemented
 
-**seccomp-BPF.** A syscall filter tight enough to matter breaks real
-`node`/`npm`/`cargo` workloads, and one loose enough not to break them blocks
-nothing an attacker wants. The spec is explicit that a fragile blanket policy is
-worse than none. The mechanisms above deny the *resources* a syscall would reach
-for, which is the property that actually matters. Deferred with reasons.
+**A broad syscall filter.** One tight enough to matter breaks real
+`node`/`npm`/`cargo` work, and one loose enough blocks nothing an attacker wants.
+The mechanisms above deny the *resources* a call would reach for. The filter that
+exists (`sandbox/calls.rs`) has one purpose: `fallocate` can take gigabytes of disk
+in microseconds, before any guard can look. It answers "not supported", and
+programs then write instead. `io_uring` can do the same and is not offered.
 
 **Hiding other processes in `/proc`.** Each sandbox now has its own PID
 namespace (§3.1), but `/proc` is still the host's, so other processes' entries
@@ -376,12 +394,10 @@ stay visible. A private `/proc` needs a mount namespace.
 | Unprivileged user namespaces | ✅ | Network isolation unavailable → capabilities refuse |
 | cgroup v2, unified hierarchy | ✅ | Memory/process limits unavailable → profiles requesting them refuse |
 | `Delegate=pids memory` on `user@.service` | ✅ (systemd default) | Same |
-| `Delegate=…cpu` | ❌ **needs root** | No CPU quota — field intentionally absent |
+| `Delegate=…cpu` | Not needed | Processor time is limited with `cgroup.freeze` (§8.4) |
 | Root at runtime | **Not required** | — |
 
-**Nothing here requires root at runtime.** The one root-gated item (CPU
-delegation) is optional and its absence removes a field rather than degrading a
-guarantee.
+**Nothing here requires root.**
 
 A host missing a mechanism is **not** refused at startup: capabilities that never
 request it still work, and one that does is refused individually with
@@ -547,8 +563,7 @@ dynamic loader and TLS stack need; `/proc`, including other same-uid processes'
 entries, because Landlock cannot scope a rule to `/proc/self`; `/sys/fs/cgroup`,
 so runtimes size their heaps correctly.
 
-**What requires root.** Nothing at runtime. CPU quota would require one-time
-`Delegate=…cpu` configuration, and until then no CPU-limit field exists.
+**What requires root.** Nothing.
 
 **What kernel features are required.** Landlock (≥ 5.13), unprivileged user
 namespaces, cgroup v2 with `memory` and `pids` delegated.
@@ -557,12 +572,13 @@ namespaces, cgroup v2 with `memory` and `pids` delegated.
 missing, or any sandbox setup step fails, the process never starts and the caller
 receives a typed, non-retryable `SANDBOX_UNAVAILABLE`.
 
-**What remains a known limitation.** No CPU quota (wall-clock timeout only). Disk
+**What remains a known limitation.** The processor limit holds on average, not at every moment. Disk
 use is a limit on what one execution writes (256 MiB, or 4 GiB for test runs). The kernel
-enforces it for a single file; for the sum of many files the worker looks ten times a
-second and ends the program, so a fast writer can pass it for a moment. Nothing starts
-or goes on while less than 1 GiB is free. `/proc` visibility of same-uid processes. No syscall filtering. No
-defence against kernel vulnerabilities or hardware side channels. On a login
+enforces it for a single file; for the sum of many files the worker looks a hundred times a
+second and ends the program, so a fast writer can pass it for a moment. Nothing limits how
+fast a program reads or writes, so a slow disk can still be kept busy. Nothing starts
+or goes on while less than 1 GiB is free. `/proc` visibility of same-uid processes. Hardly any
+syscall filtering. No defence against kernel vulnerabilities or hardware side channels. On a login
 session, limits depend on the unit in §13b being installed; without it, programs
 are refused rather than run without limits.
 

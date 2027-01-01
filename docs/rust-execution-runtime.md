@@ -257,21 +257,23 @@ holds. Nothing about readiness is faked.
 | `git.status` | 1 | `PURE` | Typed working-tree status of one worktree |
 | `git.diff` | 1 | `PURE` | Typed diff + patch generation, including untracked files, without mutating the index |
 | `git.patch.validate` | 1 | `PURE` | `git apply --check` against a worktree — validation only, never application |
+| `git.branch.create` | 1 | `NON_IDEMPOTENT` | Puts an approved patch on a new local branch without touching a checkout |
+| `git.branch.read` | 1 | `PURE` | One such branch: its commit and the files it changes, so that the control plane can publish it. At most 200 files and 2 MiB; refuses links, submodules and a branch that moved |
 
 **Slice 12 added no effectful capability. Slice 13 added exactly one:**
 `process.exec`. **Slice 14 added exactly two more:** the worktree
 create/remove pair. `code.edit` came later. The effectful production surface is
-therefore exactly `process.exec`, `code.edit`, `git.worktree.create` and
-`git.worktree.remove` — an
+therefore exactly `process.exec`, `code.edit`, `git.worktree.create`,
+`git.worktree.remove` and `git.branch.create` — an
 enumerable list a test asserts against, so a new effectful capability requires
 a deliberate, reviewed edit.
 
-No git **write** to a branch or a remote, no network, no MCP, no deployment,
+No git **write** to an existing branch or a remote, no network, no MCP, no deployment,
 no email. There is no `git.push`, `git.commit`, `git.merge`, `git.resetHard`,
 `git.clean`, `git.remote.setUrl` or `git.patch.apply` — and they are not
 filtered out at runtime, they are *unrepresentable*: `GitCommand` is an enum
-with no variant for them. Publishing an agent's work is merge-governance
-territory (a later slice).
+with no variant for them. Publishing to GitHub is the control plane's work
+(`publisher.ts`): the worker has neither a network nor the token.
 
 The test seams are **not** behind `#[cfg(test)]`, deliberately. The guarantees
 they prove are only meaningful against the real release binary over a real
@@ -626,6 +628,17 @@ the paths — a workspace-relative path can name real customer files.
   Durable BackgroundJobs already provide the outer queue, so parking here is
   correct backpressure. A request that ages out *waiting for capacity* reports
   `TIMED_OUT` against the caller's own deadline.
+- **Admission** (`admission.rs`) — before a program starts, the worker sets aside
+  the memory and the whole cores it is expected to need; checking and promising are
+  one step under one lock. The estimate comes from the last five runs of the same
+  command (the most memory plus a fifth), or is half of the limit and two cores for
+  a command that never ran. 512 MiB always stay free for the rest of the machine,
+  and nothing starts while the kernel reports memory pressure.
+  Who waits is ordered by priority plus waiting time (30 s count as one level),
+  then by the company with the fewest running programs, then by arrival; after 60 s
+  nobody is overtaken any more. After 600 s the request ends as `RESOURCE_BUSY`,
+  which means the program did not run. Priority is an order, never a permission.
+  One worker on one machine is the only gate; two workers do not know each other.
 - **Health** reports `activeExecutions` derived from live semaphore permits —
   measured, not a separate counter that could drift, and no invented CPU gauges.
 - **Cancellation** is real. `Cancel` flips a shared token; `test.delay` selects
@@ -710,6 +723,8 @@ EXECUTION_RUNTIME=rust-grpc    # gRPC to the Rust worker
 EXECUTION_RUNTIME_ADDRESS=127.0.0.1:50151
 EXECUTION_RUNTIME_WORKSPACES=ws-main=/abs/path,ws-other=/abs/other
 EXECUTION_RUNTIME_MAX_CONCURRENCY=8
+EXECUTION_RUNTIME_CPU_CORES=3.5           # Rust only; cores all sandboxes share. Default: all less one half
+EXECUTION_RUNTIME_POSTGRES=/usr/lib/postgresql/16/bin   # Rust only; optional, see §18.2
 
 # Durable execution records (Slice 10, §14). BOTH runtimes read these.
 EXECUTION_RUNTIME_STORE=/abs/path/execution-records.sqlite3
@@ -1585,15 +1600,20 @@ interface ProcessExecPayload {
   stderrLimitBytes?: number;
   sandboxProfile?: string;      // READ_ONLY_ANALYSIS (default), TEST or SCRIPT
   stdin?: string;               // at most 256 KiB; absent = closed
+  services?: string[];          // ["postgres"] or nothing; TEST only
 }
 ```
 
+`services` is set per check by whoever may govern the repository (console →
+Repositories), never by an agent. The check then finds an empty PostgreSQL in
+`DATABASE_URL` and the `PG…` variables. It starts inside the check's own sandbox and
+ends with it (`capabilities/service.rs`). The worker needs
+`EXECUTION_RUNTIME_POSTGRES`, the folder with `initdb`; without it such a check is
+refused. It takes the time to make a new database, on top of the check.
+
 **What is absent is part of the contract.** There is no `shell` flag, no raw
 command string, no `cpuTimeMs`, no `memoryMb`, no `networkAllowed`. The
-resource fields are missing because this slice does not enforce them, and a
-declared-but-unenforced limit reads as a guarantee the runtime does not
-provide — the same discipline that kept `resourceLimits` and `peakMemoryBytes`
-out of the Slice 9 port contract. The Rust side parses with
+limits belong to the profile (sandbox-security.md §8.2), so a caller cannot ask for more. The Rust side parses with
 `deny_unknown_fields`, so sending any of them is a hard `INVALID_INPUT`
 refusal, not a silently ignored field. That is asserted by a real test against
 the real binary for all three names.
