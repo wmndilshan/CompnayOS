@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ContentLayout, Header, SpaceBetween, Table, Container, Box, ColumnLayout } from "@cloudscape-design/components";
 import { getCompany, getDepartments, getTeams, getAgents } from "@/lib/os/fns";
 
-export const Route = createFileRoute("/_console/companies/$companyId")({ component: CompanyDetailPage });
+export const Route = createFileRoute("/_console/companies_/$companyId")({ component: CompanyDetailPage });
 
 function CompanyDetailPage() {
   const { companyId } = Route.useParams();

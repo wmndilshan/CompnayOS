@@ -2,6 +2,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, resolve as resolvePath } from "node:path";
 import * as grpc from "@grpc/grpc-js";
 import * as protoLoader from "@grpc/proto-loader";
+import { workerClientOptions } from "./worker-token.ts";
 import { EXECUTION_ERROR_CODES, EXECUTION_PROTOCOL_VERSION } from "../ports/execution-runtime.ts";
 import type {
   ExecutionErrorCode,
@@ -63,9 +64,13 @@ interface ExecutionRuntimeClient extends grpc.Client {
   Execute(req: Record<string, unknown>, options: grpc.CallOptions, cb: grpc.requestCallback<WireExecuteResponse>): void;
   Cancel(req: Record<string, unknown>, options: grpc.CallOptions, cb: grpc.requestCallback<{ cancelled: boolean }>): void;
   Health(req: Record<string, unknown>, options: grpc.CallOptions, cb: grpc.requestCallback<WireHealthResponse>): void;
+  Watch(req: Record<string, unknown>, options: grpc.CallOptions): grpc.ClientReadableStream<{ source: string; data: Uint8Array; droppedBytes: string }>;
 }
 
-type ClientCtor = new (address: string, credentials: grpc.ChannelCredentials) => ExecutionRuntimeClient;
+/** How long the rest of the output may take after the result has arrived. */
+const OUTPUT_TAIL_MS = 1_000;
+
+type ClientCtor = new (address: string, credentials: grpc.ChannelCredentials, options?: Partial<grpc.ClientOptions>) => ExecutionRuntimeClient;
 
 let cachedCtor: ClientCtor | null = null;
 
@@ -111,7 +116,7 @@ export class GrpcRustExecutionAdapter implements ExecutionRuntimePort {
   private getClient(): ExecutionRuntimeClient {
     if (!this.client) {
       const Ctor = loadClientCtor();
-      this.client = new Ctor(this.address, grpc.credentials.createInsecure());
+      this.client = new Ctor(this.address, grpc.credentials.createInsecure(), workerClientOptions(this.address));
     }
     return this.client;
   }
@@ -153,6 +158,8 @@ export class GrpcRustExecutionAdapter implements ExecutionRuntimePort {
     }
 
     const timeoutMs = request.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const watch = request.onOutput ? this.watch(request.executionId, request.onOutput, timeoutMs + DEADLINE_SLACK_MS) : null;
+    let ran = false;
     try {
       const wire = await this.call<WireExecuteResponse>(
         "Execute",
@@ -172,6 +179,7 @@ export class GrpcRustExecutionAdapter implements ExecutionRuntimePort {
         timeoutMs + DEADLINE_SLACK_MS,
       );
 
+      ran = toDisposition(wire.disposition) === "NEW";
       const status = toStatus(wire.status);
       const output = wire.outputJson ? (JSON.parse(wire.outputJson) as Record<string, Json>) : undefined;
       return {
@@ -200,7 +208,33 @@ export class GrpcRustExecutionAdapter implements ExecutionRuntimePort {
         metrics: { durationMs: Date.now() - startedAt },
         disposition: "UNKNOWN_OUTCOME",
       };
+    } finally {
+      // Only a process that ran in this call has output still on its way.
+      await watch?.stop(ran ? OUTPUT_TAIL_MS : 0);
     }
+  }
+
+  /** Live output beside Execute. Its failure is never the execution's failure,
+   *  and a worker without this RPC simply sends nothing. */
+  private watch(executionId: string, onOutput: NonNullable<ExecutionRequest["onOutput"]>, deadlineMs: number) {
+    const stream = this.getClient().Watch(
+      { protocolVersion: EXECUTION_PROTOCOL_VERSION, executionId },
+      { deadline: new Date(Date.now() + deadlineMs) },
+    );
+    const ended = new Promise<void>((done) => {
+      stream.on("error", () => done());
+      stream.on("end", () => done());
+    });
+    stream.on("data", (chunk) =>
+      onOutput({ stream: chunk.source === "OUTPUT_SOURCE_STDERR" ? "stderr" : "stdout", data: chunk.data, droppedBytes: Number(chunk.droppedBytes) }),
+    );
+    return {
+      stop: async (graceMs: number) => {
+        const timer = setTimeout(() => stream.cancel(), graceMs);
+        await ended;
+        clearTimeout(timer);
+      },
+    };
   }
 
   /** Capability + protocol verification (§44/§62). Returns a failure result

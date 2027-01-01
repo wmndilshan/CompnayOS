@@ -1,0 +1,25 @@
+# Persistent home for every CompanyOS sandbox cgroup (per-user unit).
+# Install: see docs/sandbox-security.md §13b.
+#
+# A service, not a bare .slice: only services and scopes accept Delegate=, and
+# Delegate= is what stops systemd rewriting cgroup.subtree_control underneath
+# live sandboxes.
+[Unit]
+Description=CompanyOS sandbox cgroup subtree
+
+[Service]
+Slice=companyos-sandbox.slice
+Delegate=memory pids
+# cgroup v2 forbids enabling controllers on a cgroup that holds processes, so
+# the holder first moves itself into a child. ($$$$: systemd turns $$ into $.)
+ExecStart=/bin/sh -c 'c=/sys/fs/cgroup$(sed -n s/^0:://p /proc/self/cgroup) && mkdir -p "$c/holder" && echo $$$$ > "$c/holder/cgroup.procs" && echo "+memory +pids" > "$c/cgroup.subtree_control" && exec sleep infinity'
+Restart=always
+# One sandbox hitting its own memory.max must not stop the others.
+OOMPolicy=continue
+# Ceiling for ALL sandboxes together, so parallel jobs cannot starve the desktop.
+MemoryMax=60%
+MemorySwapMax=0
+TasksMax=2048
+
+[Install]
+WantedBy=default.target

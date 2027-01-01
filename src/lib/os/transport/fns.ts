@@ -1,168 +1,485 @@
 import { createServerFn } from "@tanstack/react-start";
+import { z } from "zod";
+import { AUTHORITY_ACTIONS } from "../domain/runtime-types.ts";
+import { authorityLevelOf, MEMBER_ROLES, roleCan } from "../domain/membership.ts";
 import * as org from "../infrastructure/org-store.ts";
+import { AccessError, callerMiddleware, companyScope, requireAccess, requireOrg, type Caller } from "./access.ts";
 
 /* ---------------------------------------------------------------------------
- * Transport layer — createServerFn RPC. Handlers read/write real PGLite/Neon
- * rows via infrastructure stores and the application composition root.
- * No scripted demo engine or simulated output in this file.
+ * Transport layer — createServerFn RPC. Every function resolves its caller from
+ * the session (access.ts) and checks membership before it reads or writes. No
+ * input names an actor: what a caller says about who they are is ignored.
  * ------------------------------------------------------------------------- */
 
-/* --- Organizations --------------------------------------------------- */
+const id = z.string().min(1).max(200);
+const name = z.string().trim().min(1).max(200);
+const slug = z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,62}$/, "Use lower-case letters, digits and dashes.");
+const limit = z.number().int().min(1).max(500);
+const reason = z.string().max(2000).optional();
+const byId = z.object({ id });
+const inCompany = z.object({ companyId: id.optional() }).default({});
 
-export const getOrganizations = createServerFn({ method: "GET" }).handler(async () => org.listOrganizations());
+const get = createServerFn({ method: "GET" }).middleware([callerMiddleware]);
+const post = createServerFn({ method: "POST" }).middleware([callerMiddleware]);
 
-export const postOrganization = createServerFn({ method: "POST" })
-  .validator((d: unknown) => d as { name: string; slug: string })
-  .handler(async ({ data }) => org.createOrganization(data));
+/** Instance-wide rows belong to no company, so only a person who owns every
+ *  organization here may see them. */
+async function ownsInstance(caller: Caller): Promise<boolean> {
+  const { ownsWholeInstance } = await import("../infrastructure/identity-store.ts");
+  return ownsWholeInstance(caller.memberships);
+}
 
-/* --- Companies --------------------------------------------------- */
+/* --- Session, setup, members ------------------------------------------- */
 
-export const getCompanies = createServerFn({ method: "GET" }).handler(async () => org.listCompanies());
+export const getMe = get.handler(async ({ context }) => {
+  const { needsSetup } = await import("../infrastructure/identity-store.ts");
+  return {
+    userId: context.caller.userId,
+    memberships: [...context.caller.memberships].map(([organizationId, role]) => ({ organizationId, role })),
+    needsSetup: context.caller.memberships.size === 0 && (await needsSetup()),
+  };
+});
 
-export const getCompany = createServerFn({ method: "GET" })
-  .validator((d: unknown) => d as { id: string })
-  .handler(async ({ data }) => org.loadCompany(data.id));
+/** Creates an organization owned by the caller. The first one on an
+ *  installation needs the setup code; later ones need an existing owner. */
+export const postOrganization = post
+  .validator(z.object({ name, slug, setupCode: z.string().max(200).optional() }))
+  .handler(async ({ data, context }) => {
+    const identity = await import("../infrastructure/identity-store.ts");
+    const isOwner = [...context.caller.memberships.values()].includes("owner");
+    if (!isOwner) {
+      if (!(await identity.needsSetup()) || !data.setupCode || !identity.setupCodeMatches(data.setupCode)) throw new AccessError(403);
+      await identity.claimOwnerlessOrganizations(context.caller.userId);
+    }
+    const created = await org.createOrganization(data);
+    await identity.addMember(created.id, context.caller.userId, "owner");
+    return created;
+  });
 
-export const postCompany = createServerFn({ method: "POST" })
-  .validator((d: unknown) => d as { organizationId: string; name: string; slug: string; mission?: string })
-  .handler(async ({ data }) => org.createCompany(data));
+export const getMembers = get
+  .validator(z.object({ organizationId: id }))
+  .handler(async ({ data, context }) => {
+    const { listMembers } = await import("../infrastructure/identity-store.ts");
+    return listMembers(requireOrg(context.caller, data.organizationId, "manage"));
+  });
 
-/* --- Departments --------------------------------------------------- */
+export const postInvite = post
+  .validator(z.object({ organizationId: id, role: z.enum(MEMBER_ROLES) }))
+  .handler(async ({ data, context }) => {
+    const { createInvite } = await import("../infrastructure/identity-store.ts");
+    return createInvite(requireOrg(context.caller, data.organizationId, "govern"), data.role, context.caller.userId);
+  });
 
-export const getDepartments = createServerFn({ method: "GET" })
-  .validator((d: unknown) => (d ?? {}) as { companyId?: string })
-  .handler(async ({ data }) => org.listDepartments(data?.companyId));
+export const postAcceptInvite = post
+  .validator(z.object({ code: z.string().min(16).max(200) }))
+  .handler(async ({ data, context }) => {
+    const { acceptInvite } = await import("../infrastructure/identity-store.ts");
+    const joined = await acceptInvite(data.code, context.caller.userId);
+    if (!joined) throw new AccessError(403);
+    return joined;
+  });
 
-export const postDepartment = createServerFn({ method: "POST" })
-  .validator((d: unknown) => d as { companyId: string; name: string })
-  .handler(async ({ data }) => org.createDepartment(data));
+export const postMemberRole = post
+  .validator(z.object({ organizationId: id, userId: id, role: z.enum(MEMBER_ROLES).nullable() }))
+  .handler(async ({ data, context }) => {
+    const { setMemberRole } = await import("../infrastructure/identity-store.ts");
+    return { ok: await setMemberRole(requireOrg(context.caller, data.organizationId, "govern"), data.userId, data.role, context.caller.userId) };
+  });
 
-/* --- Teams --------------------------------------------------- */
+/* --- Organizations and companies --------------------------------------- */
 
-export const getTeams = createServerFn({ method: "GET" })
-  .validator((d: unknown) => (d ?? {}) as { companyId?: string })
-  .handler(async ({ data }) => org.listTeams(data?.companyId));
+export const getOrganizations = get.handler(async ({ context }) => org.listOrganizations([...context.caller.memberships.keys()]));
 
-export const postTeam = createServerFn({ method: "POST" })
-  .validator((d: unknown) => d as { companyId: string; departmentId: string; name: string })
-  .handler(async ({ data }) => org.createTeam(data));
+export const getCompanies = get.handler(async ({ context }) => org.listCompanies(await companyScope(context.caller, undefined)));
 
-/* --- Agents + human actors --------------------------------------------------- */
+export const getCompany = get.validator(byId).handler(async ({ data, context }) => org.loadCompany((await requireAccess(context.caller, "company", data.id, "read")).companyId));
 
-export const getAgents = createServerFn({ method: "GET" })
-  .validator((d: unknown) => (d ?? {}) as { companyId?: string })
-  .handler(async ({ data }) => org.listAgents(data?.companyId));
+export const postCompany = post
+  .validator(z.object({ organizationId: id, name, slug, mission: z.string().max(4000).optional() }))
+  .handler(async ({ data, context }) => {
+    requireOrg(context.caller, data.organizationId, "manage");
+    return org.createCompany({ ...data, actor: context.caller.userId });
+  });
 
-export const getAgent = createServerFn({ method: "GET" })
-  .validator((d: unknown) => d as { id: string })
-  .handler(async ({ data }) => org.loadAgent(data.id));
+/* --- Departments, teams, agents, people -------------------------------- */
 
-export const postAgent = createServerFn({ method: "POST" })
-  .validator((d: unknown) => d as { companyId: string; teamId?: string | null; managerId?: string | null; name: string; role: string; description?: string; authorityLevel?: number | null })
-  .handler(async ({ data }) => org.createAgent(data));
+export const getDepartments = get.validator(inCompany).handler(async ({ data, context }) => org.listDepartments(await companyScope(context.caller, data.companyId)));
 
-export const getActors = createServerFn({ method: "GET" })
-  .validator((d: unknown) => (d ?? {}) as { companyId?: string })
-  .handler(async ({ data }) => org.listActors(data?.companyId));
+export const postDepartment = post
+  .validator(z.object({ companyId: id, name }))
+  .handler(async ({ data, context }) => {
+    const { actorId } = await requireAccess(context.caller, "company", data.companyId, "manage");
+    return org.createDepartment({ ...data, actor: actorId });
+  });
 
-export const postHumanActor = createServerFn({ method: "POST" })
-  .validator((d: unknown) => d as { companyId: string; name: string })
-  .handler(async ({ data }) => org.createHumanActor(data));
+export const getTeams = get.validator(inCompany).handler(async ({ data, context }) => org.listTeams(await companyScope(context.caller, data.companyId)));
 
-/* --- Audit --------------------------------------------------- */
+export const postTeam = post
+  .validator(z.object({ companyId: id, departmentId: id, name }))
+  .handler(async ({ data, context }) => {
+    const { actorId } = await requireAccess(context.caller, "company", data.companyId, "manage");
+    if (!(await org.listDepartments([data.companyId])).some((d) => d.id === data.departmentId)) throw new AccessError(404);
+    return org.createTeam({ ...data, actor: actorId });
+  });
 
-export const getAuditLog = createServerFn({ method: "GET" })
-  .validator((d: unknown) => (d ?? {}) as { limit?: number })
-  .handler(async ({ data }) => org.loadAuditEvents(data?.limit));
+export const getAgents = get.validator(inCompany).handler(async ({ data, context }) => org.listAgents(await companyScope(context.caller, data.companyId)));
 
-/* --- AgentRun (formal runtime) --------------------------------------------------- */
+export const getAgent = get.validator(byId).handler(async ({ data, context }) => {
+  await requireAccess(context.caller, "agent", data.id, "read");
+  return org.loadAgent(data.id);
+});
 
-export const getAgentRuns = createServerFn({ method: "GET" })
-  .validator((d: unknown) => (d ?? {}) as { agentId?: string; limit?: number })
-  .handler(async ({ data }) => {
-    const { loadAgentRunsForAgent } = await import("../application/composition-root.ts");
-    if (data?.agentId) return loadAgentRunsForAgent(data.agentId, data.limit ?? 25);
+export const postAgent = post
+  .validator(
+    z.object({
+      companyId: id,
+      teamId: id.nullish(),
+      managerId: id.nullish(),
+      name,
+      role: name,
+      description: z.string().max(4000).optional(),
+      authorityLevel: z.number().int().min(0).max(40).nullish(),
+    }),
+  )
+  .handler(async ({ data, context }) => {
+    const { actorId, role } = await requireAccess(context.caller, "company", data.companyId, "manage");
+    // Nobody makes an agent that outranks them, and links stay inside the company.
+    if ((data.authorityLevel ?? 0) > authorityLevelOf(role)) throw new AccessError(403);
+    if (data.teamId && !(await org.listTeams([data.companyId])).some((t) => t.id === data.teamId)) throw new AccessError(404);
+    if (data.managerId && !(await org.listAgents([data.companyId])).some((a) => a.id === data.managerId)) throw new AccessError(404);
+    return org.createAgent({ ...data, actor: actorId });
+  });
+
+export const getActors = get.validator(inCompany).handler(async ({ data, context }) => org.listActors(await companyScope(context.caller, data.companyId)));
+
+/** A named person without an account: can be referred to, but holds no authority. */
+export const postHumanActor = post
+  .validator(z.object({ companyId: id, name }))
+  .handler(async ({ data, context }) => {
+    const { actorId } = await requireAccess(context.caller, "company", data.companyId, "manage");
+    return org.createHumanActor({ ...data, actor: actorId });
+  });
+
+/* --- Audit --------------------------------------------------------------- */
+
+export const getAuditLog = get
+  .validator(z.object({ limit: limit.optional() }).default({}))
+  .handler(async ({ data, context }) => org.loadAuditEvents(await companyScope(context.caller, undefined), await ownsInstance(context.caller), data.limit));
+
+/* --- AgentRun (formal runtime) ------------------------------------------- */
+
+export const getAgentRuns = get
+  .validator(z.object({ agentId: id.optional(), limit: limit.optional() }).default({}))
+  .handler(async ({ data, context }) => {
+    const { loadAgentRunsForAgent, loadAgentRun } = await import("../application/composition-root.ts");
+    if (data.agentId) {
+      await requireAccess(context.caller, "agent", data.agentId, "read");
+      return loadAgentRunsForAgent(data.agentId, data.limit ?? 25);
+    }
     const { getSql } = await import("@/lib/db");
     const sql = await getSql();
-    const rows = await sql`select id from agent_runs order by created_at desc limit ${data?.limit ?? 50}`;
-    const { loadAgentRun } = await import("../application/composition-root.ts");
+    const rows = await sql`select r.id from agent_runs r join agents a on a.id = r.agent_id
+      where a.company_id = any(${await companyScope(context.caller, undefined)}) order by r.created_at desc limit ${data.limit ?? 50}`;
     const runs = await Promise.all(rows.map((r) => loadAgentRun(String(r.id))));
     return runs.filter((r): r is NonNullable<typeof r> => r !== null);
   });
 
-export const getAgentRun = createServerFn({ method: "GET" })
-  .validator((d: unknown) => d as { id: string })
-  .handler(async ({ data }) => {
-    const { loadAgentRun, loadAgentRunEvents, loadToolExecutionsForRun, loadControlRequestsForRun, getAgentHealth } = await import("../application/composition-root.ts");
-    const [run, events, toolExecutionsRaw, controlRequests, health] = await Promise.all([
-      loadAgentRun(data.id),
-      loadAgentRunEvents(data.id),
-      loadToolExecutionsForRun(data.id),
-      loadControlRequestsForRun(data.id),
-      getAgentHealth(data.id),
-    ]);
-    // ToolExecutionResult.output/evidence are `unknown` by design (adapter-
-    // defined shape) — stringify for the serializable server-fn boundary,
-    // the UI can JSON.parse if it needs structure.
-    const toolExecutions = toolExecutionsRaw.map((t) => ({
-      ...t,
-      result: t.result ? { ...t.result, output: t.result.output === undefined ? undefined : JSON.stringify(t.result.output), evidence: t.result.evidence === undefined ? undefined : JSON.stringify(t.result.evidence) } : null,
-    }));
-    return { run, events, toolExecutions, controlRequests, health };
+export const getAgentRun = get.validator(byId).handler(async ({ data, context }) => {
+  await requireAccess(context.caller, "run", data.id, "read");
+  const { loadAgentRun, loadAgentRunEvents, loadToolExecutionsForRun, loadControlRequestsForRun, getAgentHealth } = await import("../application/composition-root.ts");
+  const [run, events, toolExecutionsRaw, controlRequests, health] = await Promise.all([
+    loadAgentRun(data.id),
+    loadAgentRunEvents(data.id),
+    loadToolExecutionsForRun(data.id),
+    loadControlRequestsForRun(data.id),
+    getAgentHealth(data.id),
+  ]);
+  // ToolExecutionResult.output/evidence are `unknown` by design (adapter-
+  // defined shape) — stringify for the serializable server-fn boundary,
+  // the UI can JSON.parse if it needs structure.
+  const toolExecutions = toolExecutionsRaw.map((t) => ({
+    ...t,
+    result: t.result ? { ...t.result, output: t.result.output === undefined ? undefined : JSON.stringify(t.result.output), evidence: t.result.evidence === undefined ? undefined : JSON.stringify(t.result.evidence) } : null,
+  }));
+  return { run, events, toolExecutions, controlRequests, health };
+});
+
+const text = (max: number) => z.string().trim().min(1).max(max);
+const limits = z
+  .object({
+    modelCalls: z.number().int().min(1).max(5_000),
+    toolCalls: z.number().int().min(1).max(20_000),
+    tokens: z.number().int().min(1_000).max(200_000_000),
+    costMicroUsd: z.number().int().min(1).max(100_000_000),
+    activeMinutes: z.number().min(0.1).max(2_880),
+  })
+  .partial()
+  .strict();
+
+/** Gives an agent an objective. It starts within a second. */
+export const postStartAgentRun = post
+  .validator(z.object({ agentId: id, objective: text(20_000), acceptance: z.string().max(8_000).optional(), repositoryId: id.optional(), limits: limits.optional(), missionLimits: limits.optional(), strategy: z.enum(["auto", "solo", "team"]).optional() }))
+  .handler(async ({ data, context }) => {
+    const { actorId, companyId } = await requireAccess(context.caller, "agent", data.agentId, "operate");
+    if (data.repositoryId && (await requireAccess(context.caller, "repository", data.repositoryId, "operate")).companyId !== companyId) throw new AccessError(404);
+    const { authorityGate } = await import("../application/composition-root.ts");
+    if ((await authorityGate.authorizeAssignment({ assignerId: actorId, agentId: data.agentId })).decision !== "ALLOW") throw new AccessError(403);
+    const { startWork } = await import("../application/agent-driver.ts");
+    const { DEFAULT_MISSION_LIMITS } = await import("../application/agent-session.ts");
+    return startWork({ ...data, companyId, startedBy: actorId, missionLimits: { ...DEFAULT_MISSION_LIMITS, ...data.missionLimits } });
   });
 
-export const postStartAgentRun = createServerFn({ method: "POST" })
-  .validator((d: unknown) => d as { agentId: string; taskId?: string | null; actor?: string })
-  .handler(async ({ data }) => {
-    const { agentRuntime } = await import("../application/composition-root.ts");
-    return agentRuntime.startAgentRun({ agentId: data.agentId, taskId: data.taskId ?? null, actor: data.actor ?? "human.operator" });
+/** Pausing, cancelling and taking over reach the whole mission: whoever stops
+ *  a coordinator does not expect its team to go on. */
+async function control(caller: Caller, runId: string, type: "PAUSE" | "CANCEL" | "TAKEOVER", why: string | undefined) {
+  const { actorId } = await requireAccess(caller, "run", runId, "operate");
+  const { checkpointProcessor } = await import("../application/composition-root.ts");
+  const { missionRuns } = await import("../application/agent-driver.ts");
+  const first = await checkpointProcessor.requestControl(runId, type, actorId, why);
+  if (first.status !== "REJECTED" && type !== "CANCEL") {
+    for (const run of await missionRuns(runId)) if (run.id !== runId && !["COMPLETED", "FAILED", "CANCELLED"].includes(run.state)) await checkpointProcessor.requestControl(run.id, "PAUSE", actorId, why);
+  }
+  return first;
+}
+const controlInput = z.object({ runId: id, reason });
+export const postCancelAgentRun = post.validator(controlInput).handler(({ data, context }) => control(context.caller, data.runId, "CANCEL", data.reason));
+export const postPauseAgentRun = post.validator(controlInput).handler(({ data, context }) => control(context.caller, data.runId, "PAUSE", data.reason));
+export const postTakeOverAgentRun = post.validator(controlInput).handler(({ data, context }) => control(context.caller, data.runId, "TAKEOVER", data.reason));
+
+/** Lets a paused or blocked run go on, with a word to the agent and, if it ran
+ *  out of budget, with more of it. */
+export const postResumeAgentRun = post
+  .validator(z.object({ runId: id, message: z.string().trim().max(8_000).optional(), limits: limits.optional(), missionLimits: limits.optional() }))
+  .handler(async ({ data, context }) => {
+    const { actorId } = await requireAccess(context.caller, "run", data.runId, "operate");
+    const { agentRuntime, authorityGate, loadAgentRun, mailbox } = await import("../application/composition-root.ts");
+    const { agentDriver, missionRuns } = await import("../application/agent-driver.ts");
+    const { sqlAgentSessionStore: sessions } = await import("../infrastructure/agent-session-store.ts");
+    const { getSql } = await import("@/lib/db");
+    const sql = await getSql();
+    const target = await loadAgentRun(data.runId);
+    if ((await authorityGate.authorizeControl({ requestedBy: actorId, targetAgentId: target!.agentId, action: "AGENT_PAUSE" })).decision !== "ALLOW") throw new AccessError(403);
+    const resume = async (runId: string) => {
+      let resumed = false;
+      const free = await agentDriver().withLease(runId, async () => {
+        const run = await loadAgentRun(runId);
+        const session = await sessions.load(runId);
+        if (!run || !session || !(run.state === "PAUSED" || (run.state === "BLOCKED" && run.blockedReason !== "SKILL_CONFLICT"))) return;
+        // A pause that was asked for and not applied yet is overtaken by this.
+        await sql`update runtime_control_requests set status = 'SUPERSEDED', applied_at = now() where run_id = ${runId} and status = 'PENDING' and type <> 'CANCEL'`;
+        await sessions.save(runId, { rejectedCompletions: 0, limits: { ...session.limits, ...data.limits } });
+        if (data.missionLimits) await sessions.save(session.missionRunId, { missionLimits: { ...(await sessions.load(session.missionRunId))!.missionLimits, ...data.missionLimits } });
+        if (runId === data.runId && data.message) await mailbox.send({ senderId: actorId, recipientId: run.agentId, agentRunId: runId, type: "MESSAGE", priority: "HIGH", content: data.message });
+        await agentRuntime.advanceAgentRun(run, { to: "EXECUTING", reason: "Resumed by a person", actor: actorId, step: "READING", patch: { metadata: { ...run.metadata, controlMode: "agent" } } });
+        resumed = true;
+      });
+      return free && resumed;
+    };
+    const resumed = await resume(data.runId);
+    if (resumed) for (const run of await missionRuns(data.runId)) if (run.id !== data.runId && run.state === "PAUSED") await resume(run.id);
+    return { resumed, state: (await loadAgentRun(data.runId))?.state ?? null };
   });
 
-export const postCancelAgentRun = createServerFn({ method: "POST" })
-  .validator((d: unknown) => d as { runId: string; requestedBy: string; reason?: string })
-  .handler(async ({ data }) => {
-    const { checkpointProcessor } = await import("../application/composition-root.ts");
-    return checkpointProcessor.requestCancel(data.runId, data.requestedBy, data.reason);
+export const postRunMessage = post
+  .validator(z.object({ runId: id, content: text(8_000) }))
+  .handler(async ({ data, context }) => {
+    const { actorId } = await requireAccess(context.caller, "run", data.runId, "operate");
+    const { loadAgentRun, mailbox } = await import("../application/composition-root.ts");
+    const run = await loadAgentRun(data.runId);
+    return mailbox.send({ senderId: actorId, recipientId: run!.agentId, agentRunId: data.runId, type: "MESSAGE", priority: "HIGH", content: data.content });
   });
 
-export const postPauseAgentRun = createServerFn({ method: "POST" })
-  .validator((d: unknown) => d as { runId: string; requestedBy: string; reason?: string })
-  .handler(async ({ data }) => {
-    const { checkpointProcessor } = await import("../application/composition-root.ts");
-    return checkpointProcessor.requestPause(data.runId, data.requestedBy, data.reason);
+/** Everything a person needs to follow a run: what it wants, does, wrote and
+ *  used. Null for runs without an objective. */
+export const getRunWork = get.validator(byId).handler(async ({ data, context }) => {
+  await requireAccess(context.caller, "run", data.id, "read");
+  const { sqlAgentSessionStore: sessions } = await import("../infrastructure/agent-session-store.ts");
+  const session = await sessions.load(data.id);
+  if (!session) return null;
+  const { agentDriver } = await import("../application/agent-driver.ts");
+  const { loadTasks } = await import("../infrastructure/mission-store.ts");
+  const { loadPatch, loadReviews } = await import("../infrastructure/workspace-manager.ts");
+  const { getSql } = await import("@/lib/db");
+  const sql = await getSql();
+  const [conversation, usage, missionUsage, missionSession, tasks, patches, models, mail] = await Promise.all([
+    sessions.messages(data.id),
+    sessions.usage(data.id),
+    sessions.missionUsage(session.missionRunId),
+    sessions.load(session.missionRunId),
+    loadTasks(data.id),
+    sql`select id from patch_artifacts where agent_run_id = ${data.id} order by created_at desc limit 20`,
+    sql`select model, outcome, count(*) as calls, sum(cost_micro_usd) as cost from model_calls where run_id = ${data.id} group by model, outcome order by model, outcome`,
+    sql`select m.id, m.sender_id, coalesce(g.name, a.name) as sender, m.type, m.content, m.created_at from runtime_messages m
+      left join agents g on g.id = m.sender_id left join actors a on a.id = m.sender_id
+      where m.id like ${`rmsg_texec_${data.id.replace(/^arun_/, "").replace(/[_%]/g, (c) => `\\${c}`)}\\_%`} order by m.created_at`,
+  ]);
+  const runStates = await sql`select t.id, r.state, r.current_action from mission_tasks t join agent_runs r on r.id = t.run_id where t.coordinator_run_id = ${data.id}`;
+  const agents = new Map((await org.listAgents([session.companyId])).map((a) => [a.id, a.name]));
+  return {
+    session: { ...session, missionLimits: missionSession?.missionLimits ?? session.missionLimits },
+    live: agentDriver().live(data.id),
+    conversation: conversation.slice(-200),
+    usage,
+    missionUsage,
+    models: models.map((m) => ({ model: String(m.model), outcome: String(m.outcome), calls: Number(m.calls), costMicroUsd: Number(m.cost) })),
+    tasks: tasks.map((t) => {
+      const run = runStates.find((r) => r.id === t.id);
+      return { ...t, agent: agents.get(t.agentId) ?? t.agentId, runState: run ? String(run.state) : null, action: run ? String(run.current_action ?? "") : null };
+    }),
+    patches: await Promise.all(patches.map(async (p) => ({ ...(await loadPatch(String(p.id)))!, reviews: await loadReviews(String(p.id)) }))),
+    sent: mail.map((m) => ({ id: String(m.id), type: String(m.type), content: String(m.content) })),
+  };
+});
+
+export const getPatch = get.validator(byId).handler(async ({ data, context }) => {
+  await requireAccess(context.caller, "patch", data.id, "read");
+  const { loadDelivery, loadPatch, loadPatchBody, loadReviews } = await import("../infrastructure/workspace-manager.ts");
+  const patch = (await loadPatch(data.id))!;
+  return { patch, body: await loadPatchBody(patch.patchSha256), reviews: await loadReviews(data.id), delivery: await loadDelivery(data.id) };
+});
+
+/** Puts an approved patch on a new local branch. Separate from the approval, and
+ *  it pushes and merges nothing: that stays with a person. */
+export const postDeliverPatch = post.validator(z.object({ patchId: id, sha256: z.string().length(64) })).handler(async ({ data, context }) => {
+  const { actorId, companyId } = await requireAccess(context.caller, "patch", data.patchId, "manage");
+  const { loadPatch } = await import("../infrastructure/workspace-manager.ts");
+  const { workspaceManager } = await import("../application/composition-root.ts");
+  if ((await loadPatch(data.patchId))!.patchSha256 !== data.sha256) throw new Error("This is not the patch you looked at. Load it again.");
+  const delivery = await workspaceManager.deliver(data.patchId, companyId, actorId);
+  await org.audit(companyId, actorId, "patch.delivered", "patch", data.patchId, `Patch ${data.patchId} (sha256 ${data.sha256.slice(0, 12)}) is commit ${delivery.commit?.slice(0, 12)} on ${delivery.branch}.`);
+  return delivery;
+});
+
+/** A person's decision about exactly the bytes they looked at. It publishes
+ *  nothing: an approved patch is an artifact that a person can apply. */
+export const postPatchDecision = post
+  .validator(z.object({ patchId: id, sha256: z.string().length(64), approve: z.boolean(), findings: z.string().trim().max(12_000).optional() }))
+  .handler(async ({ data, context }) => {
+    const { actorId, companyId } = await requireAccess(context.caller, "patch", data.patchId, "manage");
+    const { loadPatch, setPatchStatus } = await import("../infrastructure/workspace-manager.ts");
+    const { addReview } = await import("../infrastructure/mission-store.ts");
+    const { newId } = await import("../domain/ids.ts");
+    const patch = (await loadPatch(data.patchId))!;
+    if (patch.patchSha256 !== data.sha256) throw new Error("This is not the patch you looked at. Load it again.");
+    await setPatchStatus(patch.id, "UNDER_REVIEW");
+    if (!(await setPatchStatus(patch.id, data.approve ? "APPROVED" : "REJECTED"))) throw new Error(`The patch is ${(await loadPatch(patch.id))!.status} and cannot be decided any more.`);
+    const verdict = data.approve ? "APPROVED" : "REJECTED";
+    await addReview({ id: newId("rev"), patchId: patch.id, sha256: patch.patchSha256, reviewerActorId: actorId, reviewerRunId: null, verdict, findings: data.findings || "No remarks." });
+    await org.audit(companyId, actorId, `patch.${verdict.toLowerCase()}`, "patch", patch.id, `${verdict} patch ${patch.id} (sha256 ${patch.patchSha256.slice(0, 12)}).`);
+    return { status: verdict };
+  });
+
+export const getKnowledge = get.validator(byId).handler(async ({ data, context }) => {
+  await requireAccess(context.caller, "repository", data.id, "read");
+  return (await import("../infrastructure/knowledge-store.ts")).loadKnowledge(data.id);
+});
+
+/** Only a person turns what an agent proposed into something later runs are told. */
+export const postKnowledgeDecision = post.validator(z.object({ id, from: z.enum(["PROPOSED", "CONFIRMED"]), to: z.enum(["CONFIRMED", "RETIRED"]) })).handler(async ({ data, context }) => {
+  const { actorId, companyId } = await requireAccess(context.caller, "knowledge", data.id, "manage");
+  const done = await (await import("../infrastructure/knowledge-store.ts")).decideKnowledge(data.id, data.from, data.to, actorId);
+  if (done) await org.audit(companyId, actorId, `knowledge.${data.to.toLowerCase()}`, "knowledge", data.id, `${data.to} ${data.id}.`);
+  return { ok: done };
+});
+
+/** An unavailable agent gets no work, and its mission tasks go to a colleague. */
+export const postAgentAvailability = post
+  .validator(z.object({ agentId: id, available: z.boolean() }))
+  .handler(async ({ data, context }) => {
+    const { actorId, companyId } = await requireAccess(context.caller, "agent", data.agentId, "manage");
+    const { getSql } = await import("@/lib/db");
+    const sql = await getSql();
+    await sql`update agents set status = ${data.available ? "idle" : "unavailable"}, updated_at = now() where id = ${data.agentId}`;
+    await org.audit(companyId, actorId, "agent.availability", "agent", data.agentId, data.available ? "Available again." : "Marked unavailable.");
+    return { ok: true };
+  });
+
+/* --- Repositories --------------------------------------------------------- */
+
+export const getRepositories = get.validator(inCompany).handler(async ({ data, context }) => {
+  const { getSql } = await import("@/lib/db");
+  const { listRepositoryToolCommands } = await import("../infrastructure/developer-tool-store.ts");
+  const sql = await getSql();
+  const rows = await sql`select r.id, r.name, r.runtime_workspace_id, p.company_id from repositories r join projects p on p.id = r.project_id where p.company_id = any(${await companyScope(context.caller, data.companyId)}) order by r.name`;
+  return Promise.all(
+    rows.map(async (r) => ({
+      id: String(r.id),
+      companyId: String(r.company_id),
+      name: String(r.name),
+      workspaceId: r.runtime_workspace_id == null ? null : String(r.runtime_workspace_id),
+      commands: (await listRepositoryToolCommands(String(r.id))).map((c) => ({ toolId: c.toolId, command: [c.program, ...c.args].join(" "), enabled: c.enabled !== false })),
+    })),
+  );
+});
+
+/** Links a repository to a directory that the worker's operator registered.
+ *  Worker directories belong to the installation, not to a company, so only a
+ *  person who owns all of it may hand one out. */
+export const postRepository = post
+  .validator(z.object({ companyId: id, name, workspaceId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/) }))
+  .handler(async ({ data, context }) => {
+    const { actorId } = await requireAccess(context.caller, "company", data.companyId, "govern");
+    if (!(await ownsInstance(context.caller))) throw new AccessError(403);
+    const { getSql } = await import("@/lib/db");
+    const { newId } = await import("../domain/ids.ts");
+    const sql = await getSql();
+    const projectId = newId("proj");
+    const repositoryId = newId("repo");
+    await sql`insert into projects (id, company_id, name, slug) values (${projectId}, ${data.companyId}, ${data.name}, ${repositoryId.toLowerCase().replace(/_/g, "-")})`;
+    await sql`insert into repositories (id, project_id, name, runtime_workspace_id) values (${repositoryId}, ${projectId}, ${data.name}, ${data.workspaceId})`;
+    await org.audit(data.companyId, actorId, "repository.linked", "repository", repositoryId, `Repository "${data.name}" linked to workspace ${data.workspaceId}.`);
+    return { id: repositoryId };
+  });
+
+/** What `lint.run`, `test.run` and `build.run` start in this repository. No
+ *  agent can change it. */
+export const postRepositoryCommand = post
+  .validator(z.object({ repositoryId: id, toolId: z.enum(["lint.run", "test.run", "build.run"]), program: z.string().min(1).max(500), args: z.array(z.string().max(2_000)).max(100), selectors: z.record(z.string().max(100), z.array(z.string().max(2_000)).max(50)).optional(), enabled: z.boolean().optional() }))
+  .handler(async ({ data, context }) => {
+    const { actorId, companyId } = await requireAccess(context.caller, "repository", data.repositoryId, "govern");
+    const { setRepositoryToolCommand } = await import("../infrastructure/developer-tool-store.ts");
+    await setRepositoryToolCommand(data);
+    await org.audit(companyId, actorId, "repository.command_set", "repository", data.repositoryId, `${data.toolId}: ${[data.program, ...data.args].join(" ").slice(0, 300)}`);
+    return { ok: true };
   });
 
 /* --- Runtime approvals --------------------------------------------------- */
 
-export const getRuntimeApprovals = createServerFn({ method: "GET" }).handler(async () => {
+export const getRuntimeApprovals = get.handler(async ({ context }) => {
   const { loadApprovalRequest } = await import("../application/composition-root.ts");
+  const { loadToolExecution } = await import("../infrastructure/store.ts");
   const { getSql } = await import("@/lib/db");
   const sql = await getSql();
-  const rows = await sql`select id from runtime_approval_requests order by requested_at desc limit 100`;
-  const requests = await Promise.all(rows.map((r) => loadApprovalRequest(String(r.id))));
-  return requests.filter((r): r is NonNullable<typeof r> => r !== null);
+  const rows = await sql`select id from runtime_approval_requests where company_id = any(${await companyScope(context.caller, undefined)}) order by requested_at desc limit 100`;
+  const requests = (await Promise.all(rows.map((r) => loadApprovalRequest(String(r.id))))).filter((r): r is NonNullable<typeof r> => r !== null);
+  // With what the agent asked for, word for word: nobody should decide about a tool's name.
+  return Promise.all(requests.map(async (r) => ({ ...r, input: JSON.stringify((r.toolExecutionId && (await loadToolExecution(r.toolExecutionId))?.input) || {}, null, 2) })));
 });
 
-export const postRuntimeApprovalDecide = createServerFn({ method: "POST" })
-  .validator((d: unknown) => d as { requestId: string; deciderId: string; approve: boolean; decisionReason?: string })
-  .handler(async ({ data }) => {
-    const { toolExecutionRuntime } = await import("../application/composition-root.ts");
-    const result = await toolExecutionRuntime.decideApproval({
-      requestId: data.requestId,
-      deciderId: data.deciderId,
-      approve: data.approve,
-      decisionReason: data.decisionReason ?? null,
-    });
+export const postRuntimeApprovalDecide = post
+  .validator(z.object({ requestId: id, approve: z.boolean(), decisionReason: reason }))
+  .handler(async ({ data, context }) => {
+    const { actorId } = await requireAccess(context.caller, "approval", data.requestId, "operate");
+    const { approvalRuntime, loadApprovalRequest, loadAgentRun, toolExecutionRuntime } = await import("../application/composition-root.ts");
+    const { sqlAgentSessionStore } = await import("../infrastructure/agent-session-store.ts");
+    const request = (await loadApprovalRequest(data.requestId))!;
+    if (await sqlAgentSessionStore.load(request.agentRunId)) {
+      // The driver carries it out, because it alone may touch a run it may be driving.
+      const decided = await approvalRuntime.decide({ requestId: request.id, deciderId: actorId, targetAgentId: (await loadAgentRun(request.agentRunId))!.agentId, approve: data.approve, decisionReason: data.decisionReason ?? null });
+      return { authorized: decided.authorized, status: decided.request.status, outcome: null };
+    }
+    const result = await toolExecutionRuntime.decideApproval({ requestId: data.requestId, deciderId: actorId, approve: data.approve, decisionReason: data.decisionReason ?? null }, actorId);
     return { authorized: result.authorized, status: result.request.status, outcome: result.outcome?.outcome ?? null };
   });
 
-/* --- Agent health --------------------------------------------------- */
+/* --- Agent health --------------------------------------------------------- */
 
-export const getRuntimeHealth = createServerFn({ method: "GET" }).handler(async () => {
+export const getRuntimeHealth = get.handler(async ({ context }) => {
   const { getSql } = await import("@/lib/db");
   const { loadAgentRun, getAgentHealth } = await import("../application/composition-root.ts");
   const sql = await getSql();
-  const rows = await sql`select run_id from agent_health order by observed_at desc limit 100`;
+  const rows = await sql`select h.run_id from agent_health h join agent_runs r on r.id = h.run_id join agents a on a.id = r.agent_id
+    where a.company_id = any(${await companyScope(context.caller, undefined)}) order by h.observed_at desc limit 100`;
   const results = await Promise.all(
     rows.map(async (r) => {
       const runId = String(r.run_id);
@@ -173,85 +490,92 @@ export const getRuntimeHealth = createServerFn({ method: "GET" }).handler(async 
   return results.filter((r): r is typeof r & { health: NonNullable<(typeof r)["health"]> } => r.health !== null);
 });
 
-/* --- Background jobs --------------------------------------------------- */
+/* --- Background jobs ------------------------------------------------------ */
 
-export const getJobs = createServerFn({ method: "GET" })
-  .validator((d: unknown) => (d ?? {}) as { state?: import("../domain/runtime-types.ts").BackgroundJobState; limit?: number })
-  .handler(async ({ data }) => {
+const JOB_STATES = ["QUEUED", "CLAIMED", "RUNNING", "RETRY_WAIT", "SUCCEEDED", "FAILED", "DEAD_LETTER", "CANCELLED"] as const;
+
+/** A job belongs to the company named in its payload. */
+async function visibleJobs(caller: Caller, max: number, state?: string) {
+  const { getSql } = await import("@/lib/db");
+  const sql = await getSql();
+  return sql<{ id: string; state: string }>`select id, state from runtime_jobs
+    where (payload::jsonb->>'companyId' = any(${await companyScope(caller, undefined)})
+      or (payload::jsonb->>'companyId' is null and ${await ownsInstance(caller)}))
+      and (${state ?? null}::text is null or state = ${state ?? null})
+    order by updated_at desc limit ${max}`;
+}
+
+export const getJobs = get
+  .validator(z.object({ state: z.enum(JOB_STATES).optional(), limit: limit.optional() }).default({}))
+  .handler(async ({ data, context }) => {
     const { jobQueue } = await import("../application/composition-root.ts");
-    if (data?.state) return jobQueue.listJobsByState(data.state, data.limit ?? 100);
-    const { getSql } = await import("@/lib/db");
-    const sql = await getSql();
-    const rows = await sql`select id from runtime_jobs order by updated_at desc limit ${data?.limit ?? 100}`;
-    const jobs = await Promise.all(rows.map((r) => jobQueue.loadJob(String(r.id))));
+    const jobs = await Promise.all((await visibleJobs(context.caller, data.limit ?? 100, data.state)).map((r) => jobQueue.loadJob(r.id)));
     return jobs.filter((j): j is NonNullable<typeof j> => j !== null);
   });
 
-export const getJobCounts = createServerFn({ method: "GET" }).handler(async () => {
-  const { jobQueue } = await import("../application/composition-root.ts");
-  const states = ["QUEUED", "CLAIMED", "RUNNING", "RETRY_WAIT", "SUCCEEDED", "FAILED", "DEAD_LETTER", "CANCELLED"] as const;
-  const counts = await Promise.all(states.map((s) => jobQueue.countJobsByState(s)));
-  return Object.fromEntries(states.map((s, i) => [s, counts[i]]));
+export const getJobCounts = get.handler(async ({ context }) => {
+  const counts = Object.fromEntries(JOB_STATES.map((s) => [s, 0]));
+  // shortcut: counts the newest 10,000 jobs, count in SQL when there are more
+  for (const job of await visibleJobs(context.caller, 10_000)) counts[job.state] += 1;
+  return counts;
 });
 
-export const postCancelJob = createServerFn({ method: "POST" })
-  .validator((d: unknown) => d as { id: string; actor: string; reason?: string })
-  .handler(async ({ data }) => {
+export const postCancelJob = post
+  .validator(z.object({ id, reason }))
+  .handler(async ({ data, context }) => {
+    const { actorId } = await requireAccess(context.caller, "job", data.id, "manage");
     const { jobQueue } = await import("../application/composition-root.ts");
-    return jobQueue.cancelJob(data.id, data.actor, data.reason);
+    return jobQueue.cancelJob(data.id, actorId, data.reason);
   });
 
-export const postRunHealthSweep = createServerFn({ method: "POST" }).handler(async () => {
+export const postRunHealthSweep = post.handler(async ({ context }) => {
+  if (!(await ownsInstance(context.caller))) throw new AccessError(403);
   const { enqueueScheduledSweeps, jobWorker } = await import("../application/composition-root.ts");
   await enqueueScheduledSweeps();
-  const outcome = await jobWorker.runOnce();
-  return outcome;
+  return jobWorker.runOnce();
 });
 
 /* --- Authority policies --------------------------------------------------- */
 
-export const getAuthorityPolicies = createServerFn({ method: "GET" })
-  .validator((d: unknown) => d as { companyId: string })
-  .handler(async ({ data }) => {
-    const { loadAuthorityPolicies } = await import("../application/composition-root.ts");
-    return loadAuthorityPolicies(data.companyId);
-  });
+export const getAuthorityPolicies = get.validator(z.object({ companyId: id })).handler(async ({ data, context }) => {
+  await requireAccess(context.caller, "company", data.companyId, "read");
+  const { loadAuthorityPolicies } = await import("../application/composition-root.ts");
+  return loadAuthorityPolicies(data.companyId);
+});
 
-export const postAuthorityPolicy = createServerFn({ method: "POST" })
-  .validator(
-    (d: unknown) =>
-      d as {
-        companyId: string;
-        level: import("../domain/runtime-types.ts").AuthorityPolicyLevel;
-        scopeId: string;
-        action: import("../domain/runtime-types.ts").AuthorityAction;
-        effect: "allow" | "deny";
-      },
-  )
-  .handler(async ({ data }) => {
+export const postAuthorityPolicy = post
+  .validator(z.object({ companyId: id, level: z.enum(["company", "department", "team", "role", "actor"]), scopeId: id, action: z.enum(AUTHORITY_ACTIONS), effect: z.enum(["allow", "deny"]) }))
+  .handler(async ({ data, context }) => {
+    const { actorId } = await requireAccess(context.caller, "company", data.companyId, "govern");
     const { createAuthorityPolicy } = await import("../application/composition-root.ts");
     await createAuthorityPolicy(data);
+    await org.audit(data.companyId, actorId, "authority.policy_created", "company", data.companyId, `${data.effect} ${data.action} for ${data.level} ${data.scopeId}.`);
     return { ok: true };
   });
 
-export const getOrgActors = createServerFn({ method: "GET" })
-  .validator((d: unknown) => d as { companyId: string })
-  .handler(async ({ data }) => {
-    const { listOrgActorsForCompany } = await import("../application/composition-root.ts");
-    return listOrgActorsForCompany(data.companyId);
-  });
+export const getOrgActors = get.validator(z.object({ companyId: id })).handler(async ({ data, context }) => {
+  await requireAccess(context.caller, "company", data.companyId, "read");
+  const { listOrgActorsForCompany } = await import("../application/composition-root.ts");
+  return listOrgActorsForCompany(data.companyId);
+});
 
-/* --- Model providers + credentials --------------------------------------------------- */
+/* --- Model providers + credentials ---------------------------------------- */
 
-export const getProviders = createServerFn({ method: "GET" }).handler(async () => {
+async function requireSomewhere(caller: Caller, capability: "read" | "manage"): Promise<void> {
+  if (![...caller.memberships.values()].some((role) => roleCan(role, capability))) throw new AccessError(403);
+}
+
+export const getProviders = get.handler(async ({ context }) => {
+  await requireSomewhere(context.caller, "read");
   const { GrokChatModel, DeepSeekChatModel, GeminiChatModel } = await import("../infrastructure/model-provider.ts");
   const providers = [new GrokChatModel(), new DeepSeekChatModel(), new GeminiChatModel()];
   return providers.map((p) => ({ id: p.id, available: p.available() }));
 });
 
-export const postTestProvider = createServerFn({ method: "POST" })
-  .validator((d: unknown) => d as { id: "grok" | "deepseek" | "gemini" })
-  .handler(async ({ data }) => {
+export const postTestProvider = post
+  .validator(z.object({ id: z.enum(["grok", "deepseek", "gemini"]) }))
+  .handler(async ({ data, context }) => {
+    await requireSomewhere(context.caller, "manage"); // a test is a paid call
     const { GrokChatModel, DeepSeekChatModel, GeminiChatModel } = await import("../infrastructure/model-provider.ts");
     const model = data.id === "grok" ? new GrokChatModel() : data.id === "deepseek" ? new DeepSeekChatModel() : new GeminiChatModel();
     if (!model.available()) return { ok: false, reason: "unavailable" as const };
@@ -259,39 +583,35 @@ export const postTestProvider = createServerFn({ method: "POST" })
     return result;
   });
 
-export const getCredentials = createServerFn({ method: "GET" })
-  .validator((d: unknown) => (d ?? {}) as { companyId?: string })
-  .handler(async ({ data }) => {
-    const { listCredentials } = await import("../infrastructure/credential-store.ts");
-    return listCredentials(data?.companyId);
-  });
+export const getCredentials = get.validator(inCompany).handler(async ({ data, context }) => {
+  const { listCredentials } = await import("../infrastructure/credential-store.ts");
+  return listCredentials(await companyScope(context.caller, data.companyId, "manage"));
+});
 
-export const postCredential = createServerFn({ method: "POST" })
-  .validator((d: unknown) => d as { companyId: string; name: string; provider: string; kind: string; fields: Record<string, string> })
-  .handler(async ({ data }) => {
+export const postCredential = post
+  .validator(z.object({ companyId: id, name, provider: name, kind: name, fields: z.record(z.string().max(100), z.string().max(20_000)) }))
+  .handler(async ({ data, context }) => {
+    const { actorId } = await requireAccess(context.caller, "company", data.companyId, "manage");
     const { createCredential } = await import("../infrastructure/credential-store.ts");
-    return createCredential(data);
+    const created = await createCredential(data);
+    await org.audit(data.companyId, actorId, "credential.created", "credential", created.id, `Credential "${data.name}" stored.`);
+    return created;
   });
 
-export const postCredentialDelete = createServerFn({ method: "POST" })
-  .validator((d: unknown) => d as { id: string })
-  .handler(async ({ data }) => {
-    const { deleteCredential } = await import("../infrastructure/credential-store.ts");
-    await deleteCredential(data.id);
-    return { ok: true };
-  });
+export const postCredentialDelete = post.validator(byId).handler(async ({ data, context }) => {
+  const { actorId, companyId } = await requireAccess(context.caller, "credential", data.id, "manage");
+  const { deleteCredential } = await import("../infrastructure/credential-store.ts");
+  await deleteCredential(data.id);
+  await org.audit(companyId, actorId, "credential.deleted", "credential", data.id, "Credential deleted.");
+  return { ok: true };
+});
 
-export const postCredentialTest = createServerFn({ method: "POST" })
-  .validator((d: unknown) => d as { id: string })
-  .handler(async ({ data }) => {
-    const { openCredential } = await import("../infrastructure/credential-store.ts");
-    const fields = await openCredential(data.id);
-    if (!fields) return { ok: false, reason: "not_found" as const };
-    // A real check: the credential decrypts and has at least one field —
-    // never a fake "always succeeds" response. Provider-specific live
-    // verification (e.g. an actual API call) belongs to postTestProvider for
-    // the three wired model providers; arbitrary credential kinds have no
-    // universal live-check endpoint, so decryption + field presence is the
-    // honest signal available here.
-    return { ok: Object.keys(fields).length > 0, fieldNames: Object.keys(fields) };
-  });
+export const postCredentialTest = post.validator(byId).handler(async ({ data, context }) => {
+  await requireAccess(context.caller, "credential", data.id, "manage");
+  const { openCredential } = await import("../infrastructure/credential-store.ts");
+  const fields = await openCredential(data.id);
+  if (!fields) return { ok: false, reason: "not_found" as const };
+  // Decryption and field presence only: arbitrary credential kinds have no
+  // universal live check. postTestProvider does one for the model providers.
+  return { ok: Object.keys(fields).length > 0, fieldNames: Object.keys(fields) };
+});

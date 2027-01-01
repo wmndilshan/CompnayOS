@@ -140,7 +140,8 @@ describe("coding tools", () => {
   });
 
   it("keeps CEO off the coding loop", () => {
-    assert.deepEqual(ROLE_TOOLS.ceo, ["message.send", "task.assign", "company.roster", "company.capacity"]);
+    for (const tool of ["file.edit", "file.create", "file.delete", "file.apply_patch", "code.rename", "sandbox.exec", "git.commit", "git.push"]) assert.ok(!ROLE_TOOLS.ceo.includes(tool), tool);
+    for (const tool of ["task.assign", "task.integrate", "message.send"]) assert.ok(ROLE_TOOLS.ceo.includes(tool), tool);
   });
 
   it("maps agent status onto the tools in use", () => {

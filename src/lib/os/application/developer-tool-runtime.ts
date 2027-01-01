@@ -12,9 +12,11 @@ import {
   type DeveloperToolResult,
   type RepositoryToolConfigPort,
 } from "./developer-tools.ts";
+import { redactForLog } from "../infrastructure/credentials.ts";
+import { OutputAnalyzer } from "./diagnostics.ts";
 import { deriveExecutionId } from "./execution-attempt.ts";
-import type { ExecutionRuntimePort, ProcessExecOutput } from "../ports/execution-runtime.ts";
-import type { AuditPort, RuntimeToolAdapter, RuntimeToolContext, RuntimeToolResult, ToolRegistryPort } from "../domain/runtime-types.ts";
+import type { ExecutionOutputChunk, ExecutionRuntimePort, ProcessExecOutput } from "../ports/execution-runtime.ts";
+import type { AuditPort, RuntimeToolAdapter, RuntimeToolContext, RuntimeToolResult, ToolEvent, ToolRegistryPort } from "../domain/runtime-types.ts";
 
 /* ---------------------------------------------------------------------------
  * The developer-tool adapter (Phase D Slice 16 §11/§12/§20/§21/§30/§31).
@@ -184,9 +186,11 @@ export function createDeveloperToolAdapter(
       }
       const executionId = developerToolExecutionId(context.toolExecutionId);
 
+      const onEvent = context.onEvent;
       const outcome = await deps.execution.execute({
         executionId,
         kind: "process.exec",
+        ...(onEvent ? { onOutput: liveEvents(context.toolExecutionId, onEvent) } : {}),
         workspaceId: executionWorkspaceId,
         payload: payload as unknown as Record<string, Json>,
         timeoutMs: spec.timeoutMs,
@@ -327,6 +331,7 @@ export function createDeveloperToolAdapter(
           `${toolId} exceeded the ${spec.sandboxProfile} profile's ${code === "MEMORY_LIMIT_EXCEEDED" ? "memory" : "process"} limit and was terminated by the kernel.`,
         );
       }
+      if (code === "DISK_LIMIT_EXCEEDED") return failure(code, `${toolId}: ${outcome.error?.message ?? "too much was written to the disk"}`);
       if (code === "INVALID_INPUT" || code === "INVALID_PATH" || code === "WORKSPACE_NOT_FOUND") {
         // A policy refusal at the Rust boundary (a program not on the
         // allowlist, a cwd outside the root, an unknown sandbox profile). The
@@ -355,6 +360,26 @@ export function createDeveloperToolAdapter(
       }
       await deps.execution.cancel(developerToolExecutionId(executionId));
     },
+  };
+}
+
+/** Turns raw chunks into redacted events for the caller of the tool. */
+function liveEvents(toolExecutionId: string, onEvent: (event: ToolEvent) => void): (chunk: ExecutionOutputChunk) => void {
+  const analyzer = new OutputAnalyzer();
+  const send = (event: Omit<ToolEvent, "toolExecutionId">) => {
+    try {
+      onEvent({ ...event, toolExecutionId } as ToolEvent);
+    } catch {
+      // A listener's bug must not fail the tool it listens to.
+    }
+  };
+  return (chunk) => {
+    if (chunk.droppedBytes) send({ type: "dropped", bytes: chunk.droppedBytes });
+    for (const event of analyzer.push(chunk.stream, chunk.data)) {
+      if (event.type === "line") send({ ...event, text: String(redactForLog(event.text)) });
+      else if (event.type === "tests") send({ ...event });
+      else send({ type: "diagnostic", diagnostic: { ...event.diagnostic, message: String(redactForLog(event.diagnostic.message)) } });
+    }
   };
 }
 

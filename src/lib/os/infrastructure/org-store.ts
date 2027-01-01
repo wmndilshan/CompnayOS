@@ -31,13 +31,18 @@ export async function audit(companyId: string, actor: string, action: string, re
     values (${newId("aud")}, ${companyId}, ${actor}, ${action}, ${resourceType}, ${resourceId}, ${summary})`;
 }
 
-export async function loadAuditEvents(limit = 200) {
+/** Events of these companies. `everything` adds the ones tied to no company. */
+export async function loadAuditEvents(companyIds: string[], everything: boolean, limit = 200) {
   const sql = await getSql();
-  const rows = await sql`select * from audit_events order by created_at desc limit ${limit}`;
+  const rows = await sql`select e.*, coalesce(a.name, g.name) as display_name from audit_events e
+    left join actors a on a.id = e.actor_name left join agents g on g.id = e.actor_name
+    where e.company_id = any(${companyIds}) or (e.company_id is null and ${everything})
+    order by e.created_at desc limit ${limit}`;
   return rows.map((r) => ({
     id: str(r.id),
     companyId: str(r.company_id),
-    actor: str(r.actor_name),
+    actor: str(r.display_name ?? r.actor_name),
+    actorId: str(r.actor_name),
     action: str(r.action),
     resourceType: strOrNull(r.resource_type),
     resourceId: strOrNull(r.resource_id),
@@ -59,9 +64,9 @@ function mapOrganization(r: Record<string, unknown>): Organization {
   return { id: str(r.id), name: str(r.name), slug: str(r.slug), createdAt: iso(r.created_at) };
 }
 
-export async function listOrganizations(): Promise<Organization[]> {
+export async function listOrganizations(ids: string[]): Promise<Organization[]> {
   const sql = await getSql();
-  const rows = await sql`select * from organizations order by created_at desc`;
+  const rows = await sql`select * from organizations where id = any(${ids}) order by created_at desc`;
   return rows.map(mapOrganization);
 }
 
@@ -96,9 +101,9 @@ function mapCompany(r: Record<string, unknown>): Company {
   };
 }
 
-export async function listCompanies(): Promise<Company[]> {
+export async function listCompanies(ids: string[]): Promise<Company[]> {
   const sql = await getSql();
-  const rows = await sql`select * from companies order by created_at desc`;
+  const rows = await sql`select * from companies where id = any(${ids}) order by created_at desc`;
   return rows.map(mapCompany);
 }
 
@@ -108,11 +113,11 @@ export async function loadCompany(id: string): Promise<Company | null> {
   return rows[0] ? mapCompany(rows[0]) : null;
 }
 
-export async function createCompany(input: { organizationId: string; name: string; slug: string; mission?: string }): Promise<Company> {
+export async function createCompany(input: { actor: string; organizationId: string; name: string; slug: string; mission?: string }): Promise<Company> {
   const sql = await getSql();
   const id = newId("co");
   await sql`insert into companies (id, organization_id, name, slug, mission) values (${id}, ${input.organizationId}, ${input.name}, ${input.slug}, ${input.mission ?? ""})`;
-  await audit(id, "human.operator", "company.created", "company", id, `Company "${input.name}" created.`);
+  await audit(id, input.actor, "company.created", "company", id, `Company "${input.name}" created.`);
   return { id, organizationId: input.organizationId, name: input.name, slug: input.slug, status: "active", mission: input.mission ?? "", createdAt: isoNow() };
 }
 
@@ -129,17 +134,17 @@ function mapDepartment(r: Record<string, unknown>): Department {
   return { id: str(r.id), companyId: str(r.company_id), name: str(r.name), createdAt: iso(r.created_at) };
 }
 
-export async function listDepartments(companyId?: string): Promise<Department[]> {
+export async function listDepartments(companyIds: string[]): Promise<Department[]> {
   const sql = await getSql();
-  const rows = companyId ? await sql`select * from departments where company_id = ${companyId} order by created_at desc` : await sql`select * from departments order by created_at desc`;
+  const rows = await sql`select * from departments where company_id = any(${companyIds}) order by created_at desc`;
   return rows.map(mapDepartment);
 }
 
-export async function createDepartment(input: { companyId: string; name: string }): Promise<Department> {
+export async function createDepartment(input: { actor: string; companyId: string; name: string }): Promise<Department> {
   const sql = await getSql();
   const id = newId("dept");
   await sql`insert into departments (id, company_id, name) values (${id}, ${input.companyId}, ${input.name})`;
-  await audit(input.companyId, "human.operator", "department.created", "department", id, `Department "${input.name}" created.`);
+  await audit(input.companyId, input.actor, "department.created", "department", id, `Department "${input.name}" created.`);
   return { id, companyId: input.companyId, name: input.name, createdAt: isoNow() };
 }
 
@@ -157,17 +162,17 @@ function mapTeam(r: Record<string, unknown>): Team {
   return { id: str(r.id), companyId: str(r.company_id), departmentId: str(r.department_id), name: str(r.name), createdAt: iso(r.created_at) };
 }
 
-export async function listTeams(companyId?: string): Promise<Team[]> {
+export async function listTeams(companyIds: string[]): Promise<Team[]> {
   const sql = await getSql();
-  const rows = companyId ? await sql`select * from teams where company_id = ${companyId} order by created_at desc` : await sql`select * from teams order by created_at desc`;
+  const rows = await sql`select * from teams where company_id = any(${companyIds}) order by created_at desc`;
   return rows.map(mapTeam);
 }
 
-export async function createTeam(input: { companyId: string; departmentId: string; name: string }): Promise<Team> {
+export async function createTeam(input: { actor: string; companyId: string; departmentId: string; name: string }): Promise<Team> {
   const sql = await getSql();
   const id = newId("team");
   await sql`insert into teams (id, company_id, department_id, name) values (${id}, ${input.companyId}, ${input.departmentId}, ${input.name})`;
-  await audit(input.companyId, "human.operator", "team.created", "team", id, `Team "${input.name}" created.`);
+  await audit(input.companyId, input.actor, "team.created", "team", id, `Team "${input.name}" created.`);
   return { id, companyId: input.companyId, departmentId: input.departmentId, name: input.name, createdAt: isoNow() };
 }
 
@@ -213,9 +218,9 @@ function mapAgent(r: Record<string, unknown>): Agent {
   };
 }
 
-export async function listAgents(companyId?: string): Promise<Agent[]> {
+export async function listAgents(companyIds: string[]): Promise<Agent[]> {
   const sql = await getSql();
-  const rows = companyId ? await sql`select * from agents where company_id = ${companyId} order by created_at desc` : await sql`select * from agents order by created_at desc`;
+  const rows = await sql`select * from agents where company_id = any(${companyIds}) order by created_at desc`;
   return rows.map(mapAgent);
 }
 
@@ -226,6 +231,7 @@ export async function loadAgent(id: string): Promise<Agent | null> {
 }
 
 export async function createAgent(input: {
+  actor: string;
   companyId: string;
   teamId?: string | null;
   managerId?: string | null;
@@ -241,7 +247,7 @@ export async function createAgent(input: {
   const tools = toolsForRole(input.role, "agent");
   await sql`insert into agents (id, company_id, team_id, manager_id, actor_id, name, role, description, authority_level, tools)
     values (${id}, ${input.companyId}, ${input.teamId ?? null}, ${input.managerId ?? null}, ${actorId}, ${input.name}, ${input.role}, ${input.description ?? ""}, ${input.authorityLevel ?? null}, ${JSON.stringify(tools)})`;
-  await audit(input.companyId, "human.operator", "agent.created", "agent", id, `Agent "${input.name}" (${input.role}) created.`);
+  await audit(input.companyId, input.actor, "agent.created", "agent", id, `Agent "${input.name}" (${input.role}) created.`);
   return {
     id,
     companyId: input.companyId,
@@ -258,16 +264,16 @@ export async function createAgent(input: {
   };
 }
 
-export async function createHumanActor(input: { companyId: string; name: string }): Promise<Actor> {
+export async function createHumanActor(input: { actor: string; companyId: string; name: string }): Promise<Actor> {
   const sql = await getSql();
   const id = newId("actor");
   await sql`insert into actors (id, company_id, type, name) values (${id}, ${input.companyId}, ${"human"}, ${input.name})`;
-  await audit(input.companyId, "human.operator", "actor.created", "actor", id, `Human actor "${input.name}" created.`);
+  await audit(input.companyId, input.actor, "actor.created", "actor", id, `Human actor "${input.name}" created.`);
   return { id, companyId: input.companyId, type: "human", name: input.name, createdAt: isoNow() };
 }
 
-export async function listActors(companyId?: string): Promise<Actor[]> {
+export async function listActors(companyIds: string[]): Promise<Actor[]> {
   const sql = await getSql();
-  const rows = companyId ? await sql`select * from actors where company_id = ${companyId} order by created_at desc` : await sql`select * from actors order by created_at desc`;
+  const rows = await sql`select * from actors where company_id = any(${companyIds}) order by created_at desc`;
   return rows.map((r) => ({ id: str(r.id), companyId: str(r.company_id), type: str(r.type) as "human" | "agent", name: str(r.name), createdAt: iso(r.created_at) }));
 }

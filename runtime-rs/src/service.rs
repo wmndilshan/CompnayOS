@@ -5,14 +5,21 @@
 //! Beyond that this layer decodes JSON payloads, delegates to the Engine, and
 //! encodes the outcome. It contains no capability logic and no policy.
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
+use tokio::sync::mpsc;
 use tonic::{Request, Response, Status as TonicStatus};
 
 use crate::errors::ErrorCode;
 use crate::execution::{
     Disposition, Engine, ExecuteInput, Status, PROTOCOL_VERSION, RUNTIME_VERSION,
 };
+use crate::process::output::{Position, Source};
+
+/// A watch creates an entry before the id is known to be real.
+const MAX_WATCHED_ID: usize = 512;
 
 pub mod pb {
     tonic::include_proto!("companyos.execution.v1");
@@ -23,6 +30,7 @@ use pb::{
     CancelRequest, CancelResponse, ExecuteRequest, ExecuteResponse,
     ExecutionDisposition as PbDisposition, ExecutionError as PbError,
     ExecutionMetrics as PbMetrics, ExecutionStatus as PbStatus, HealthRequest, HealthResponse,
+    OutputChunk, OutputSource, WatchRequest,
 };
 
 fn to_pb_disposition(disposition: Disposition) -> PbDisposition {
@@ -69,6 +77,17 @@ fn mismatch_response(execution_id: String, message: String) -> ExecuteResponse {
         }),
         metrics: None,
         disposition: PbDisposition::Refused as i32,
+    }
+}
+
+/// Chunks on their way to one watcher. Its end is what tells `watch` to stop.
+pub struct Watching(mpsc::Receiver<Result<OutputChunk, TonicStatus>>);
+
+impl tonic::codegen::tokio_stream::Stream for Watching {
+    type Item = Result<OutputChunk, TonicStatus>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
     }
 }
 
@@ -185,6 +204,50 @@ impl ExecutionRuntime for ExecutionRuntimeService {
         let cancelled = self.engine.cancel(&req.execution_id).await;
         tracing::info!(execution_id = %req.execution_id, cancelled, "cancel requested");
         Ok(Response::new(CancelResponse { cancelled }))
+    }
+
+    type WatchStream = Watching;
+
+    async fn watch(
+        &self,
+        request: Request<WatchRequest>,
+    ) -> Result<Response<Watching>, TonicStatus> {
+        let req = request.into_inner();
+        if let Some(message) = check_protocol(req.protocol_version) {
+            return Err(TonicStatus::failed_precondition(message));
+        }
+        if req.execution_id.is_empty() || req.execution_id.len() > MAX_WATCHED_ID {
+            return Err(TonicStatus::invalid_argument(
+                "execution_id is missing or too long",
+            ));
+        }
+        let engine = Arc::clone(&self.engine);
+        let feed = engine.outputs.feed(&req.execution_id);
+        let (send, receive) = mpsc::channel(16);
+        tokio::spawn(async move {
+            let mut at = Position::default();
+            loop {
+                let chunk = tokio::select! {
+                    chunk = feed.next(&mut at) => chunk,
+                    () = send.closed() => None,
+                };
+                let Some(chunk) = chunk else { break };
+                let source = match chunk.source {
+                    Source::Stdout => OutputSource::Stdout,
+                    Source::Stderr => OutputSource::Stderr,
+                };
+                let chunk = OutputChunk {
+                    source: source as i32,
+                    data: chunk.data,
+                    dropped_bytes: chunk.dropped,
+                };
+                if send.send(Ok(chunk)).await.is_err() {
+                    break;
+                }
+            }
+            engine.outputs.leave(&req.execution_id, feed);
+        });
+        Ok(Response::new(Watching(receive)))
     }
 
     async fn health(

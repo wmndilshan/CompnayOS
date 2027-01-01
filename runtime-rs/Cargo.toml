@@ -16,7 +16,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 # waitpid and prctl(PR_SET_PDEATHSIG). These are genuine syscalls — the
 # alternative would be shelling out to `kill`, which is exactly the sort of
 # indirection this capability exists to avoid.
-nix = { version = "0.31", features = ["process", "signal", "sched", "mount"] }
+nix = { version = "0.31", features = ["process", "signal", "sched", "mount", "fs", "inotify"] }
 # Slice 15 (hard sandbox). Landlock (landlock_create_ruleset/add_rule/
 # restrict_self) has no wrapper in `nix`, and the sandbox applies namespaces
 # inside a `pre_exec` hook where only async-signal-safe raw calls are legal.
@@ -30,6 +30,13 @@ sha2 = "0.10"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
+tree-sitter = "0.27.3"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-typescript = "0.23.2"
+tree-sitter-rust = "0.24.2"
+tree-sitter-python = "0.25.0"
+tree-sitter-go = "0.25.0"
+ignore = "0.4.35"
 
 # The worker itself.
 [[bin]]

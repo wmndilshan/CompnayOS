@@ -51,7 +51,7 @@ use std::path::Path;
 /// Git subcommands this runtime will ever invoke.
 ///
 /// An enum rather than a string is the point (§9/§53): there is no code path
-/// that takes a caller-supplied subcommand. `push`, `commit`, `merge`,
+/// that takes a caller-supplied subcommand. `push`, `merge`,
 /// `reset`, `clean` and `remote` are absent by construction — not filtered out
 /// at runtime, simply unrepresentable. Adding one is a deliberate source
 /// change that a reviewer sees.
@@ -86,6 +86,15 @@ pub enum GitCommand {
     /// runs it without a scratch index, and [`super::runner::GitRunner`]
     /// exposes it only through a method that requires one.
     AddIntentToAdd,
+    /// The five steps of [`super::deliver`]: a commit on a new branch, made in
+    /// a scratch index. `read-tree` and `apply --cached` write that index only.
+    ReadTree,
+    ApplyCached,
+    WriteTree,
+    /// `git hash-object -t commit -w` of a commit this runtime has written out.
+    HashCommit,
+    /// `git update-ref`, always with the old value, which creates a branch or fails.
+    UpdateRef,
 }
 
 impl GitCommand {
@@ -103,6 +112,11 @@ impl GitCommand {
             // `-A` covers additions, modifications and deletions; `-N` makes
             // every one of them intent-to-add rather than a real staging.
             GitCommand::AddIntentToAdd => &["add", "-A", "-N"],
+            GitCommand::ReadTree => &["read-tree"],
+            GitCommand::ApplyCached => &["apply", "--cached"],
+            GitCommand::WriteTree => &["write-tree"],
+            GitCommand::HashCommit => &["hash-object", "-t", "commit", "-w"],
+            GitCommand::UpdateRef => &["update-ref"],
         }
     }
 
@@ -120,7 +134,14 @@ impl GitCommand {
     /// Drives the capability execution class: a command that changes something
     /// can never be replayed after an unknown outcome.
     pub fn is_effectful(self) -> bool {
-        matches!(self, GitCommand::WorktreeAdd | GitCommand::WorktreeRemove)
+        matches!(
+            self,
+            GitCommand::WorktreeAdd
+                | GitCommand::WorktreeRemove
+                | GitCommand::WriteTree
+                | GitCommand::HashCommit
+                | GitCommand::UpdateRef
+        )
     }
 
     /// Does this command need to write the repository's ADMINISTRATIVE area —

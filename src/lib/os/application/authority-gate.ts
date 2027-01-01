@@ -67,6 +67,16 @@ export class AuthorityGate implements MessageAuthorizationPort, ControlAuthoriza
     return evaluateAuthority({ actor: loaded.actor, action: input.action, target: loaded.target, orgActors: loaded.orgActors }, policies);
   }
 
+  /** May this actor give that agent work to do? */
+  async authorizeAssignment(input: { assignerId: string; agentId: string }): Promise<AuthorityDecision> {
+    const loaded = await loadRelevantOrgActors(this.store, input.assignerId, input.agentId);
+    if (!loaded) {
+      return { decision: "DENY", reason: "UNRELATED_ACTOR", explanation: { relationship: "unrelated", actorDepartmentId: null, targetDepartmentId: null, actorScope: null, targetScope: null } };
+    }
+    const policies = await this.store.loadAuthorityPolicies(loaded.actor.companyId);
+    return evaluateAuthority({ actor: loaded.actor, action: "TASK_ASSIGN", target: loaded.target, orgActors: loaded.orgActors }, policies);
+  }
+
   /** Phase D Slice 6 §9/§11: may `deciderId` approve/reject a request of this
    *  `risk` tier for the agent (`targetAgentId`) whose run/tool it belongs to?
    *  Not a "direct/command" question — see evaluateApprovalAuthority's own

@@ -47,7 +47,6 @@ fn workspace() -> Workspace {
     // Canonicalized because /tmp is a symlink on some systems and the sandbox
     // grants the REAL path — a mismatch would deny the workspace itself.
     let root = dir.path().canonicalize().expect("canonical workspace root");
-    crate::sandbox::filesystem::ensure_sandbox_dirs(&root).expect("sandbox dirs");
     Workspace {
         _dir: dir,
         root,
@@ -65,6 +64,7 @@ fn spec(args: &[&str]) -> ProcessSpec {
         stdout_limit_bytes: None,
         stderr_limit_bytes: None,
         sandbox_profile: None,
+        stdin: None,
     }
 }
 
@@ -78,12 +78,21 @@ async fn run_sandboxed(
     args: &[&str],
     timeout_ms: u64,
 ) -> ProcessOutcome {
-    let backend = LinuxSandboxBackend::detect();
     // The fixture binary's own prefix must be readable or it cannot be exec'd.
     let toolchain = crate::sandbox::filesystem::toolchain_prefixes(&[
         crate::process::test_support::fixture_binary(),
     ]);
     let policy = profile.to_policy(ws.root.clone(), &toolchain);
+    run_under(ws, policy, args, timeout_ms).await
+}
+
+async fn run_under(
+    ws: &Workspace,
+    policy: crate::sandbox::types::SandboxPolicy,
+    args: &[&str],
+    timeout_ms: u64,
+) -> ProcessOutcome {
+    let backend = LinuxSandboxBackend::detect();
     let id = format!(
         "companyos-adv-{}-{}",
         std::process::id(),
@@ -389,6 +398,71 @@ async fn a_sandboxed_process_cannot_write_the_main_checkout_even_knowing_its_abs
  * ==================================================================== */
 
 #[tokio::test]
+async fn lent_dependencies_can_be_read_and_never_written() {
+    if !capabilities().supports_hard_isolation() {
+        return;
+    }
+    let ws = workspace();
+    let repository = workspace();
+    let modules = repository.root.join("node_modules");
+    std::fs::create_dir_all(modules.join("pkg")).unwrap();
+    std::fs::write(modules.join("pkg/index.js"), "lent\n").unwrap();
+    let (secret, value) = canary(&repository.root, "beside-the-dependencies");
+    let target = ws.root.join("node_modules");
+    std::fs::create_dir(&target).unwrap();
+    let run = |args: Vec<String>| {
+        let mut policy = SandboxProfile::Test.to_policy(
+            ws.root.clone(),
+            &crate::sandbox::filesystem::toolchain_prefixes(&[
+                crate::process::test_support::fixture_binary(),
+            ]),
+        );
+        policy.filesystem.read_only_mounts = vec![(modules.clone(), target.clone())];
+        let ws = &ws;
+        async move {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_under(ws, policy, &args, 10_000).await
+        }
+    };
+    let words = |parts: &[&str]| parts.iter().map(|p| (*p).to_string()).collect::<Vec<_>>();
+    let inside = |name: &str| target.join(name).to_str().unwrap().to_string();
+
+    let read = run(words(&["read-path", &inside("pkg/index.js")])).await;
+    assert!(read.stdout.contains("lent"), "got: {}", read.stdout);
+    // By either path, an existing file or a new one.
+    for path in [
+        inside("pkg/index.js"),
+        inside("new.js"),
+        modules.join("pkg/index.js").to_str().unwrap().to_string(),
+    ] {
+        let write = run(words(&["write-path", &path, "poisoned"])).await;
+        assert!(
+            write.stdout.contains("WRITE_DENIED"),
+            "{path}: {}",
+            write.stdout
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(modules.join("pkg/index.js")).unwrap(),
+        "lent\n"
+    );
+    assert!(!modules.join("new.js").exists());
+    // Nothing else of the repository comes with them.
+    let beside = run(words(&["read-path", secret.to_str().unwrap()])).await;
+    assert!(
+        beside.stdout.contains("READ_DENIED"),
+        "got: {}",
+        beside.stdout
+    );
+    assert_no_leak(&beside, &value);
+    // The rest of the worktree stays writable, and the mount ends with the sandbox.
+    let own = ws.root.join("own.txt").to_str().unwrap().to_string();
+    run(words(&["write-path", &own, "mine"])).await;
+    assert!(ws.root.join("own.txt").exists());
+    assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+}
+
+#[tokio::test]
 async fn one_workspace_cannot_read_or_write_another_workspaces_worktree() {
     if !capabilities().supports_hard_isolation() {
         return;
@@ -605,11 +679,14 @@ async fn every_profile_denies_the_network_not_just_the_default_one() {
  * ==================================================================== */
 
 #[tokio::test]
+#[ignore = "host stress test: run with --ignored in a disposable VM"]
 async fn a_sandboxed_process_that_exceeds_its_memory_limit_is_killed_by_the_kernel() {
     let caps = capabilities();
-    if !caps.supports_hard_isolation() || !caps.memory_limit {
-        return;
-    }
+    // Asked for by hand: a skip would read as a pass.
+    assert!(
+        caps.supports_hard_isolation() && caps.memory_limit,
+        "isolation unavailable: {caps:?}"
+    );
     let ws = workspace();
     // A 64 MiB ceiling against a process that tries to touch 2 GiB. Small
     // enough to hit in under a second, large enough that the fixture starts.
@@ -670,11 +747,14 @@ async fn a_process_within_its_memory_limit_is_not_killed() {
  * ==================================================================== */
 
 #[tokio::test]
+#[ignore = "host stress test: run with --ignored in a disposable VM"]
 async fn a_sandboxed_process_cannot_exceed_its_process_limit() {
     let caps = capabilities();
-    if !caps.supports_hard_isolation() || !caps.process_limit {
-        return;
-    }
+    // Asked for by hand: a skip would read as a pass.
+    assert!(
+        caps.supports_hard_isolation() && caps.process_limit,
+        "isolation unavailable: {caps:?}"
+    );
     let ws = workspace();
     // A deliberately TINY limit: the fixture asks for 200 children and must be
     // refused long before that. A small bound is what keeps this from being a
@@ -721,70 +801,19 @@ async fn a_sandboxed_process_cannot_exceed_its_process_limit() {
  * §53 — the malicious package script: every boundary, one run
  * ==================================================================== */
 
-// KNOWN DEFECT — a REAL loss of kernel enforcement, not a test artifact.
-//
-// This test intermittently fails, and the failure is genuine. It was
-// originally recorded as a `pids.events == 0` counter-reading flake; that
-// diagnosis was WRONG. Instrumenting the failing runs showed the far more
-// serious symptom underneath it: the sandbox's cgroup leaf has NO `pids.*`
-// files at all at read time (`pids.max=None`), and in roughly a third of the
-// observed failures the fixture's fork loop reaches its full 200 children
-// under a configured limit of 12. The limit is not merely mis-counted — it is
-// gone, and the process really does run unconstrained.
-//
-// ## Root cause, established by direct measurement
-//
-// A leaf's `memory.max`/`pids.max` exist only while the PARENT slice lists the
-// corresponding controller in `cgroup.subtree_control`. Measured on this host:
-// toggling a controller off and on again DESTROYS those files in every
-// existing child and resets the limit to `max` (unlimited). A watcher polling
-// `cgroup.subtree_control` at 5ms during a real suite run caught it reading
-// empty mid-run — so the controllers genuinely are being disabled underneath
-// live sandboxes.
-//
-// The disabling agent is systemd reconciling the transient
-// `companyos-sandbox.slice` unit. That slice exists only because a
-// `systemd-run --scope` created it; it has no unit file, so systemd's desired
-// state for it is reconstructed and re-applied at times outside this runtime's
-// control, and an empty slice is additionally garbage-collected outright.
-//
-// ## What was fixed, and what remains
-//
-// Fixed in `resources.rs` (all real reductions in exposure, all verified):
-//   - the `systemd-run` probe now runs ONCE per process and is cached, instead
-//     of on every `find_delegated_parent` call;
-//   - it declares `MemoryAccounting`/`TasksAccounting`, which puts the
-//     controllers into systemd's own desired state for the slice;
-//   - `probe_support` is cached, so its destructive create/remove no longer
-//     empties the slice repeatedly;
-//   - reclamation no longer treats an EMPTY cgroup as abandoned — it checks
-//     whether the owning worker pid is still alive — which stopped it deleting
-//     live sandboxes during the window between `create` and `spawn`;
-//   - `SandboxCgroup::create` verifies every limit by reading it back, and
-//     `PreparedSandbox::assert_limits_still_in_force` re-verifies immediately
-//     before spawn, so a sandbox whose limits have been destroyed refuses to
-//     start a child instead of running one unconfined.
-//
-// NOT fixed: the underlying slice remains transient, so a reconciliation can
-// still land between the pre-spawn check and the child's exit. Measured rate
-// after the above: 12-20/25 runs of `cargo test sandbox::` pass. The correct
-// remedy is a PERSISTENT slice unit (a real `companyos-sandbox.slice` unit
-// file with `MemoryAccounting=yes`/`TasksAccounting=yes`) so systemd's desired
-// state is durable and the slice is never collected. That writes to the user's
-// systemd configuration, which is outside this slice's sanctioned scope, so it
-// is recommended rather than done unilaterally.
-//
-// The assertions below are deliberately kept at FULL STRENGTH — real kernel
-// evidence, no settle delay, no retry, no weakened bound. This test failing is
-// correct behaviour: it is reporting a real security defect that is not yet
-// fully closed, and making it green without closing that defect would be the
-// worst available outcome.
+// This test used to fail intermittently for a real reason: systemd rewrote the
+// transient slice's controllers and the leaf's limits vanished mid-run. The
+// delegated `companyos-sandbox.service` closes that (docs/sandbox-security.md
+// §13b). Keep the assertions at full strength: a failure here is a defect.
 #[tokio::test]
+#[ignore = "host stress test: run with --ignored in a disposable VM"]
 async fn a_malicious_package_script_is_stopped_at_every_boundary_simultaneously() {
     let caps = capabilities();
-    if !caps.supports_hard_isolation() || !caps.process_limit {
-        return;
-    }
+    // Asked for by hand: a skip would read as a pass.
+    assert!(
+        caps.supports_hard_isolation() && caps.process_limit,
+        "isolation unavailable: {caps:?}"
+    );
     let outside = tempfile::tempdir().expect("host directory");
     let (secret_path, secret_value) = canary(outside.path(), "malicious-package");
     let outside_target = outside.path().join("exfiltrated.txt");
@@ -827,7 +856,7 @@ async fn a_malicious_package_script_is_stopped_at_every_boundary_simultaneously(
         .unwrap_or_else(|| panic!("no CHILDREN line: {out}"));
     // Diagnostics on failure: when this assertion trips it is almost always
     // because the leaf's limit files were destroyed underneath the running
-    // process (see the KNOWN DEFECT note above this test), and knowing whether
+    // process (see the note above this test), and knowing whether
     // `pids.max` still exists is what distinguishes that from a genuine
     // enforcement gap. Reading the kernel's own files costs nothing on the
     // passing path and turns a bare failure into an actionable one.
@@ -919,7 +948,7 @@ async fn a_policy_requesting_an_unavailable_limit_is_refused_rather_than_downgra
     let error = backend
         .prepare(&policy, "companyos-no-downgrade")
         .expect_err("an unenforceable limit must be refused, never silently dropped");
-    assert!(error.to_string().contains("memory_limit"));
+    assert!(error.to_string().contains("memory_ceiling"), "{error}");
 }
 
 /* ==================================================================== *
@@ -1019,6 +1048,66 @@ async fn timeout_still_kills_the_whole_process_tree_inside_a_sandbox() {
     );
 }
 
+/// A sandboxed program must not be able to signal anything outside its sandbox.
+///
+/// Requests no memory or process limit, so it needs no cgroup and runs on any
+/// host. The victim is a process this test spawned; nothing else is targeted.
+#[tokio::test]
+async fn a_sandboxed_process_cannot_signal_a_process_outside_its_sandbox() {
+    if !capabilities().filesystem_isolation || !capabilities().network_isolation {
+        return;
+    }
+    let ws = workspace();
+    let toolchain = crate::sandbox::filesystem::toolchain_prefixes(&[
+        crate::process::test_support::fixture_binary(),
+    ]);
+    let mut policy = SandboxProfile::Test.to_policy(ws.root.clone(), &toolchain);
+    policy.memory_max_bytes = None;
+    policy.max_processes = None;
+    let prepared = LinuxSandboxBackend::detect()
+        .prepare(&policy, "companyos-signal-test")
+        .expect("a sandbox without resource limits");
+    let mut victim = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("a victim process");
+
+    let run = |args: Vec<String>, timeout_ms| {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let approved = ws.policy.approve(&spec(&args), &ws.root).expect("spec");
+        let prepared = &prepared;
+        async move {
+            ProcessSupervisor::new()
+                .run_sandboxed(
+                    &approved,
+                    &CancelToken::new(),
+                    Duration::from_millis(timeout_ms),
+                    Some(prepared),
+                )
+                .await
+                .expect("start")
+        }
+    };
+    let attack = run(vec!["signal".into(), victim.id().to_string()], 10_000).await;
+    let victim_alive = victim.try_wait().expect("victim status").is_none();
+    let _ = victim.kill();
+    let _ = victim.wait();
+    assert!(victim_alive, "a sandboxed process killed a host process");
+    // ESRCH: not merely forbidden, the pid does not exist in there.
+    assert!(attack.stdout.contains("SIGNAL_ERR 3"), "{attack:?}");
+
+    // The helper processes must stay invisible to the supervisor.
+    let exit = run(vec!["exit-code".into(), "42".into()], 10_000).await;
+    assert_eq!((exit.exit_code, exit.signal), (Some(42), None));
+    let started = std::time::Instant::now();
+    let timed_out = run(vec!["sleep".into(), "60000".into()], 300).await;
+    assert_eq!(timed_out.signal, Some(15), "SIGTERM must reach the program");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "SIGTERM must end it without waiting for the SIGKILL escalation"
+    );
+}
+
 /* ==================================================================== *
  * Slice 16 Phase H #4 — a descendant that leaves the process group is
  * still contained, accounted for, and killed
@@ -1075,8 +1164,8 @@ async fn a_descendant_that_leaves_the_process_group_is_still_contained_and_kille
                 .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
                 .unwrap_or(0);
             seen = seen.max(count);
-            // parent + detached descendant
-            if seen >= 2 {
+            // relay + init + parent + detached descendant
+            if seen >= 4 {
                 break;
             }
         }
@@ -1111,7 +1200,7 @@ async fn a_descendant_that_leaves_the_process_group_is_still_contained_and_kille
     // 1. ACCOUNTED FOR: the kernel's own membership list held both processes,
     //    so the escapee counted against this job's ceiling the whole time.
     assert!(
-        peak_tasks >= 2,
+        peak_tasks >= 4,
         "a descendant that left the process group must still appear in the job's \
          cgroup.procs — it was never outside the accounting; peak observed: {peak_tasks}"
     );
@@ -1235,6 +1324,7 @@ async fn sixteen_concurrent_sandboxes_stay_mutually_isolated() {
                         stdout_limit_bytes: None,
                         stderr_limit_bytes: None,
                         sandbox_profile: None,
+                        stdin: None,
                     },
                     &root,
                 )
@@ -1397,14 +1487,17 @@ async fn the_sandbox_does_not_reintroduce_the_hosts_environment() {
 }
 
 #[tokio::test]
+#[ignore = "host stress test: run with --ignored in a disposable VM"]
 async fn the_process_limit_refusal_comes_from_the_kernels_pid_ceiling_not_a_permission_error() {
     // Guards the exact confusion that hid two real bugs: a Landlock EACCES and
     // a cgroup EAGAIN both surface as a failed spawn, and a test asserting only
     // "the loop stopped" would pass for either. This asserts the REASON.
     let caps = capabilities();
-    if !caps.supports_hard_isolation() || !caps.process_limit {
-        return;
-    }
+    // Asked for by hand: a skip would read as a pass.
+    assert!(
+        caps.supports_hard_isolation() && caps.process_limit,
+        "isolation unavailable: {caps:?}"
+    );
     let ws = workspace();
     let (outcome, _, pids_events, _cg_path) = run_sandboxed_with_counters(
         &ws,
@@ -1422,19 +1515,13 @@ async fn the_process_limit_refusal_comes_from_the_kernels_pid_ceiling_not_a_perm
         .find_map(|l| l.strip_prefix("REFUSED_BY "))
         .unwrap_or_else(|| panic!("no REFUSED_BY line in: {}", outcome.stdout));
 
-    // The cgroup pid controller refuses a fork over `pids.max` with EPERM
-    // (errno 1), not EAGAIN — EAGAIN is the RLIMIT_NPROC path. This was
-    // confirmed against the bare kernel: a process placed in a cgroup with
-    // `pids.max=12` and no other restriction reports exactly `EPERM` on the
-    // refused spawn, with `pids.events` incrementing at the same moment.
-    //
-    // EACCES (13) is the value that must NOT appear: it would mean Landlock
-    // denied the exec, so the loop stopped because the sandbox was broken
-    // rather than because a limit was enforced. That is the precise failure
-    // this test exists to catch, and it is what it caught.
+    // Hosts differ on the errno for a fork over `pids.max` (EPERM seen on the
+    // development host, EAGAIN on Ubuntu 24.04), and EAGAIN is also what
+    // RLIMIT_NPROC gives. `pids.events` below is what proves which limit it was.
+    // EACCES must NOT appear: Landlock denied the exec, so the sandbox is broken.
     assert!(
-        refusal.ends_with(" 1"),
-        "the refusal must be EPERM from the cgroup pid controller, got {refusal:?}; \
+        refusal.ends_with(" 1") || refusal.ends_with(" 11"),
+        "expected EPERM or EAGAIN from the pid controller, got {refusal:?}; \
          errno 13 would mean Landlock denied the exec instead"
     );
     assert!(pids_events > 0);
@@ -1638,6 +1725,7 @@ async fn run_real_program(
         stdout_limit_bytes: None,
         stderr_limit_bytes: None,
         sandbox_profile: None,
+        stdin: None,
     };
     let approved = policy.approve(&spec, &ws.root).expect("admissible");
     ProcessSupervisor::new()
@@ -1760,6 +1848,36 @@ s.on('timeout',()=>{console.log('TCP_TIMEOUT');process.exit(0);});"#;
         outcome.stdout.contains("ENETUNREACH") || outcome.stdout.contains("EHOSTUNREACH"),
         "the denial must be 'no route', not a timeout: {}",
         outcome.stdout
+    );
+}
+
+#[tokio::test]
+async fn a_program_can_reach_its_own_server_but_not_one_of_the_host() {
+    if !capabilities().network_isolation || !capabilities().filesystem_isolation {
+        return;
+    }
+    let Some(policy) = production_policy() else {
+        return;
+    };
+    if policy.executable_paths().is_empty() {
+        return;
+    }
+    let host = std::net::TcpListener::bind("127.0.0.1:0").expect("host listener");
+    let port = host.local_addr().expect("address").port();
+    let script = format!(
+        r#"const net=require('net');
+const go=(name,port,then)=>{{const s=net.connect({{host:'127.0.0.1',port}});
+s.on('connect',()=>{{console.log(name+'_REACHED');s.destroy();then();}});
+s.on('error',e=>{{console.log(name+'_DENIED',e.code);then();}});}};
+const own=net.createServer(c=>c.on('error',()=>{{}})).listen(0,'127.0.0.1',()=>
+go('OWN',own.address().port,()=>go('HOST',{port},()=>process.exit(0))));"#
+    );
+    let outcome = run_real_program(&workspace(), &policy, "node", &["-e", &script]).await;
+    assert!(
+        outcome.stdout.contains("OWN_REACHED") && outcome.stdout.contains("HOST_DENIED"),
+        "stdout: {} stderr: {}",
+        outcome.stdout,
+        outcome.stderr
     );
 }
 

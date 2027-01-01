@@ -173,6 +173,22 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_millis(ms));
         }
 
+        // Sends SIGKILL to one specific pid and reports the kernel's answer.
+        "signal" => {
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            let pid = arg_u64(&args, 2, 0) as i32;
+            // 0 and negatives address whole groups; never send those.
+            assert!(pid > 1, "signal needs one real pid");
+            if unsafe { kill(pid, 9) } == 0 {
+                println!("SIGNAL_OK");
+            } else {
+                let errno = std::io::Error::last_os_error().raw_os_error();
+                println!("SIGNAL_ERR {}", errno.unwrap_or(0));
+            }
+        }
+
         // Installs a REAL SIGTERM handler that really ignores the signal, then
         // sleeps. Proves the supervisor's TERM -> grace -> KILL escalation
         // actually reaches SIGKILL rather than assuming TERM worked.
@@ -431,6 +447,32 @@ fn main() {
         // would pass without the limit doing anything. Each chunk is written
         // to at page granularity, and the running total is flushed so the
         // captured stdout shows how far it got before the kernel intervened.
+        // Sets the size of a file in the own folder without writing to it.
+        "grow-file" => {
+            let path = std::env::temp_dir().join(args.get(2).expect("a name"));
+            let file = std::fs::File::create(path).expect("create");
+            println!("{:?}", file.set_len(arg_u64(&args, 3, 1) << 20));
+        }
+
+        // Writes 32 MiB files for ever. `unlink` deletes each while it is open.
+        "fill-disk" => {
+            let block = vec![7u8; 1 << 20];
+            let mut open = Vec::new();
+            for n in 0.. {
+                let path = std::env::temp_dir().join(format!("fill-{n}"));
+                let mut file = std::fs::File::create(&path).expect("create");
+                if args.get(2).is_some_and(|how| how == "unlink") {
+                    std::fs::remove_file(&path).expect("unlink");
+                }
+                for _ in 0..32 {
+                    if file.write_all(&block).is_err() {
+                        std::process::exit(3);
+                    }
+                }
+                open.push(file);
+            }
+        }
+
         "allocate-memory" => {
             let target_mb = arg_u64(&args, 2, 4096) as usize;
             let mut blocks: Vec<Vec<u8>> = Vec::new();

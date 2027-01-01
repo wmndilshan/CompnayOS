@@ -49,6 +49,9 @@ pub enum ErrorCode {
     /// The kernel refused a fork because the sandbox's `pids.max` was reached.
     /// Non-retryable for the same reason.
     ProcessLimitExceeded,
+    /// The process wrote more to the disk than its profile allows, or the disk
+    /// ran nearly full, and it was killed. Non-retryable for the same reason.
+    DiskLimitExceeded,
 
     /* --- governed developer tools (Phase D Slice 16) -------------------- */
     /// A supervised process really ran, was really measured, and exited with a
@@ -90,6 +93,7 @@ impl ErrorCode {
             ErrorCode::SandboxUnavailable => "SANDBOX_UNAVAILABLE",
             ErrorCode::MemoryLimitExceeded => "MEMORY_LIMIT_EXCEEDED",
             ErrorCode::ProcessLimitExceeded => "PROCESS_LIMIT_EXCEEDED",
+            ErrorCode::DiskLimitExceeded => "DISK_LIMIT_EXCEEDED",
             ErrorCode::ProcessExitNonzero => "PROCESS_EXIT_NONZERO",
         }
     }
@@ -117,6 +121,7 @@ impl ErrorCode {
             ErrorCode::SandboxUnavailable,
             ErrorCode::MemoryLimitExceeded,
             ErrorCode::ProcessLimitExceeded,
+            ErrorCode::DiskLimitExceeded,
             ErrorCode::ProcessExitNonzero,
         ];
         ALL.iter().copied().find(|c| c.as_str() == value)

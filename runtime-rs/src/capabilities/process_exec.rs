@@ -81,6 +81,87 @@ pub(crate) fn sandbox_id(execution_id: &str) -> String {
     format!("companyos-exec-{safe}-{}-{n}", std::process::id())
 }
 
+/// The HOME and TMPDIR of one execution, so that caches and temporary files
+/// never become part of the work. For a script, the only place it may write
+/// to. Deleted when the execution ends.
+struct OwnFolder(std::path::PathBuf);
+
+impl OwnFolder {
+    fn create() -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+        // Short, because the path of a Unix socket may have 107 characters.
+        let name = format!("cos-{:x}-{:x}", std::process::id(), now.as_nanos());
+        let path = std::env::temp_dir().canonicalize()?.join(name);
+        // Fails when the name is taken, so nobody can prepare it for us.
+        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+        std::fs::write(path.join(".hosts"), "127.0.0.1 localhost\n")?;
+        Ok(Self(path))
+    }
+
+    /// `/etc/hosts` with nothing in it but `localhost`. The host's own file
+    /// stays unreadable: it can name machines nobody here needs to know of.
+    fn hosts(&self) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+        let target = std::path::PathBuf::from("/etc/hosts");
+        target.exists().then(|| (self.0.join(".hosts"), target))
+    }
+}
+
+/// Deletes what a killed worker left behind. The name holds the worker's pid;
+/// a folder of someone else, or of a worker that still runs, stays.
+pub fn remove_orphaned_folders(temp: &std::path::Path) {
+    use std::os::unix::fs::MetadataExt;
+    let me = unsafe { libc::getuid() };
+    for entry in std::fs::read_dir(temp).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let owner = (name.to_str())
+            .and_then(|n| n.strip_prefix("cos-")?.split_once('-'))
+            .and_then(|(pid, _)| u32::from_str_radix(pid, 16).ok());
+        let Some(pid) = owner else { continue };
+        let mine = entry.metadata().is_ok_and(|m| m.is_dir() && m.uid() == me);
+        if mine && !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+impl Drop for OwnFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The installed dependencies a worktree borrows from its repository, and where
+/// its programs look for them. Nothing when it has its own.
+fn lent_dependencies(
+    worktree: &std::path::Path,
+    folder: &str,
+    workspaces: &crate::workspace::WorkspaceRegistry,
+) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let repositories: Vec<_> = workspaces
+        .ids()
+        .iter()
+        .filter_map(|id| workspaces.root(id).map(std::path::Path::to_path_buf))
+        .collect();
+    let source =
+        crate::capabilities::code::compiler::dependencies_of(worktree, &repositories, folder)?;
+    let target = worktree.join(folder);
+    // Git does not see an empty folder, so this leaves no trace in a patch.
+    let _ = std::fs::create_dir(&target);
+    let own = std::fs::symlink_metadata(&target).ok()?;
+    (own.is_dir() && std::fs::read_dir(&target).ok()?.next().is_none()).then_some((source, target))
+}
+
+/// Where the packages of a Python virtual environment are. Its own `python` is
+/// never run: only programs found at startup are.
+fn python_packages(venv: &std::path::Path) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(venv.join("lib"))
+        .ok()?
+        .flatten()
+        .map(|e| e.path().join("site-packages"))
+        .find(|p| p.is_dir())
+}
+
 /// The capability. Holds the policy resolved at startup — the executable
 /// allowlist is a property of the WORKER, established once, not something a
 /// request can influence (§10/§47).
@@ -173,7 +254,7 @@ impl Capability for ProcessExec {
         // The authorized root, resolved by the workspace registry. The caller
         // supplies a workspace ID, never a path (§13/§46).
         let root = ctx.workspaces.resolve_root(&ctx.workspace_id)?;
-        let approved = self.policy.approve(&spec, &root)?;
+        let mut approved = self.policy.approve(&spec, &root)?;
 
         // Effective timeout (§24) = MIN(the engine's remaining deadline, this
         // spec's own timeoutMs). The engine remains the single timeout
@@ -227,62 +308,130 @@ impl Capability for ProcessExec {
         // `ProcessPolicy::approve` — so narrowing to it can only ever tighten
         // the grant, never widen it. A process that runs at the root still gets
         // the root; one that runs in a subdirectory gets only that subdirectory.
-        let writable_root = approved.working_directory.clone();
-
-        // The sandbox's HOME and TMPDIR live inside the WRITABLE root, so they
-        // must exist there before the ruleset is built — creating them at the
-        // workspace root instead would leave the child pointing at directories
-        // the tightened ruleset no longer permits it to write.
-        crate::sandbox::filesystem::ensure_sandbox_dirs(&writable_root).map_err(|e| {
-            CapabilityError::new(
-                ErrorCode::Internal,
-                format!("could not prepare the sandbox working directories: {e}"),
-            )
+        let id = sandbox_id(&ctx.execution_id);
+        let own = OwnFolder::create()
+            .map_err(|e| CapabilityError::new(ErrorCode::Internal, format!("own folder: {e}")))?;
+        for name in ["HOME", "TMPDIR"] {
+            let own = own.0.to_string_lossy().into_owned();
+            approved.environment.insert(name.to_string(), own);
+        }
+        let worktree = approved.working_directory.clone();
+        let mut lent = vec![lent_dependencies(
+            &worktree,
+            "node_modules",
+            &ctx.workspaces,
+        )];
+        if approved.alias == "python3" {
+            let venv = lent_dependencies(&worktree, ".venv", &ctx.workspaces);
+            let source = venv.as_ref().map(|(source, _)| source.clone());
+            let packages = python_packages(&source.clone().unwrap_or(worktree.join(".venv")));
+            if let Some(packages) = packages {
+                // Named as the program sees it: under the worktree.
+                let seen =
+                    match source.and_then(|s| Some(packages.strip_prefix(s).ok()?.to_path_buf())) {
+                        Some(inside) => worktree.join(".venv").join(inside),
+                        None => packages,
+                    };
+                let seen = seen.to_string_lossy().into_owned();
+                approved.environment.insert("PYTHONPATH".into(), seen);
+            }
+            // Compiled files would end up in the agent's patch.
+            let on = "1".to_string();
+            approved
+                .environment
+                .insert("PYTHONDONTWRITEBYTECODE".into(), on);
+            lent.push(venv);
+        }
+        let (writable_root, also_writable, readable) = match profile {
+            SandboxProfile::Script => (own.0.clone(), vec![], vec![worktree]),
+            _ => (worktree, vec![own.0.clone()], vec![]),
+        };
+        let mut written_to = vec![own.0.clone()];
+        if writable_root != own.0 {
+            written_to.push(writable_root.clone());
+        }
+        let mut sandbox_policy = profile.to_policy_with_extra_roots(
+            writable_root.clone(),
+            &self.toolchain_prefixes,
+            also_writable,
+            readable,
+        );
+        sandbox_policy.filesystem.read_only_mounts =
+            lent.into_iter().flatten().chain(own.hosts()).collect();
+        let prepared = self.sandbox.prepare(&sandbox_policy, &id).map_err(|e| {
+            // SANDBOX_UNAVAILABLE, and deliberately NOT retryable: a host
+            // that cannot enforce isolation will not be able to a moment
+            // later, and retrying would only repeat the refusal. This is
+            // the third, separate axis from Slice 11's transport retry and
+            // Slice 12's execution class.
+            //
+            // Slice 16 Phase E: the refusal carries its portable
+            // classification too. Both variants mean NOTHING EXECUTED —
+            // `SandboxTermination::nothing_executed()` is true for exactly
+            // these two — which is the distinction the durable-execution
+            // layer needs to decide whether an interrupted NON_IDEMPOTENT
+            // execution is safe to replay. A refusal that cannot be told
+            // apart from a process that ran and died would have to be
+            // treated as possibly-effectful forever.
+            let classified = crate::sandbox::SandboxTermination::from_setup_failure(&e);
+            let mut err = CapabilityError::new(ErrorCode::SandboxUnavailable, e.to_string());
+            err.retryable = false;
+            err.with_output(serde_json::json!({
+                "sandboxTermination": classified.as_str(),
+                "sandboxProfile": profile.as_str(),
+            }))
         })?;
-        let sandbox_policy = profile.to_policy(writable_root.clone(), &self.toolchain_prefixes);
-        let prepared = self
-            .sandbox
-            .prepare(&sandbox_policy, &sandbox_id(&ctx.execution_id))
-            .map_err(|e| {
-                // SANDBOX_UNAVAILABLE, and deliberately NOT retryable: a host
-                // that cannot enforce isolation will not be able to a moment
-                // later, and retrying would only repeat the refusal. This is
-                // the third, separate axis from Slice 11's transport retry and
-                // Slice 12's execution class.
-                //
-                // Slice 16 Phase E: the refusal carries its portable
-                // classification too. Both variants mean NOTHING EXECUTED —
-                // `SandboxTermination::nothing_executed()` is true for exactly
-                // these two — which is the distinction the durable-execution
-                // layer needs to decide whether an interrupted NON_IDEMPOTENT
-                // execution is safe to replay. A refusal that cannot be told
-                // apart from a process that ran and died would have to be
-                // treated as possibly-effectful forever.
-                let classified = crate::sandbox::SandboxTermination::from_setup_failure(&e);
-                let mut err = CapabilityError::new(ErrorCode::SandboxUnavailable, e.to_string());
-                err.retryable = false;
-                err.with_output(serde_json::json!({
-                    "sandboxTermination": classified.as_str(),
-                    "sandboxProfile": profile.as_str(),
-                }))
-            })?;
 
-        let outcome = self
-            .supervisor
-            .run_sandboxed(&approved, &ctx.cancel, effective, Some(&prepared))
-            .await
-            .map_err(|e| {
-                // A spawn that never happened. Distinct from a process that
-                // ran and failed: nothing executed, so nothing could have had
-                // an effect. Marked retryable because the usual causes (fd
-                // exhaustion, transient ENOMEM) genuinely can clear.
-                let mut err = CapabilityError::new(
-                    ErrorCode::ResourceBusy,
-                    format!("PROCESS_SPAWN_FAILED: {}", e.0),
-                );
-                err.retryable = true;
-                err
-            })?;
+        let disk = crate::sandbox::disk::DiskGuard::start(
+            written_to,
+            sandbox_policy.disk_max_bytes.unwrap_or(u64::MAX),
+            prepared.member_list(),
+        )
+        .map_err(|why| CapabilityError::new(ErrorCode::DiskLimitExceeded, why))?;
+        let run = self.supervisor.run_watched(
+            &approved,
+            &ctx.cancel,
+            effective,
+            Some(&prepared),
+            Some(Arc::clone(&ctx.output)),
+        );
+        tokio::pin!(run);
+        let mut too_much = None;
+        let outcome = tokio::select! {
+            outcome = &mut run => outcome,
+            why = disk.exceeded() => {
+                too_much = Some(why);
+                prepared.kill_all();
+                run.await
+            }
+        };
+        let outcome = outcome.map_err(|e| {
+            // A spawn that never happened. Distinct from a process that
+            // ran and failed: nothing executed, so nothing could have had
+            // an effect. Marked retryable because the usual causes (fd
+            // exhaustion, transient ENOMEM) genuinely can clear.
+            let mut err = CapabilityError::new(
+                ErrorCode::ResourceBusy,
+                format!("PROCESS_SPAWN_FAILED: {}", e.0),
+            );
+            err.retryable = true;
+            err
+        })?;
+
+        // A cancellation in the same moment stays a cancellation. A single file
+        // at its limit ends in SIGXFSZ, or in an error the program reports itself.
+        if outcome.termination == crate::process::supervisor::Termination::Signalled {
+            if outcome.signal == Some(libc::SIGXFSZ) {
+                too_much = Some("one of its files grew too large".to_string());
+            }
+            if let Some(why) = too_much {
+                tracing::warn!(execution_id = %ctx.execution_id, sandbox_profile = profile.as_str(), resource_limit_code = "DISK_LIMIT_EXCEEDED", %why, "sandbox terminated");
+                return Err(CapabilityError::new(
+                    ErrorCode::DiskLimitExceeded,
+                    format!("the process was terminated: {why}"),
+                ));
+            }
+        }
 
         /* --- resource-limit classification (Slice 15 §38/§39) -----------
          * Read from the KERNEL's own counters rather than inferred from the
@@ -532,6 +681,157 @@ mod tests {
         assert_eq!(out["termination"], "EXITED");
         assert_eq!(out["stdoutTruncated"], false);
         assert!(out["stdout"].as_str().unwrap().contains("exiting 0"));
+    }
+
+    #[tokio::test]
+    async fn home_and_tmpdir_are_outside_the_work_and_gone_afterwards() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _g) = ctx_for(dir.path());
+        let run = |args: Vec<String>| {
+            let ctx = &ctx;
+            async move {
+                capability()
+                    .execute(
+                        ctx,
+                        serde_json::json!({ "program": "fixture", "args": args }),
+                    )
+                    .await
+                    .unwrap()["stdout"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            }
+        };
+        let seen = run(vec!["print-env".into()]).await;
+        let folder = |name: &str| {
+            let line = seen
+                .lines()
+                .find_map(|l| l.split(&format!("{name}=")).nth(1));
+            line.unwrap_or_else(|| panic!("{name} missing in {seen}"))
+                .to_string()
+        };
+        assert_eq!(folder("HOME"), folder("TMPDIR"));
+        assert!(!folder("TMPDIR").starts_with(dir.path().to_str().unwrap()));
+        assert!(!std::path::Path::new(&folder("TMPDIR")).exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        let hosts = run(vec!["read-path".into(), "/etc/hosts".into()]).await;
+        assert!(hosts.contains("127.0.0.1 localhost"), "{hosts}");
+    }
+
+    #[tokio::test]
+    async fn python_checks_use_the_repositorys_virtual_environment() {
+        let path = std::env::var("PATH").unwrap();
+        let Ok(policy) = ProcessPolicy::with_interpreters(&path, "python3") else {
+            eprintln!("SKIPPED: python3 or a production program is not installed");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (admin, tree) = (base.join(".git/worktrees/a"), base.join("trees/a"));
+        let packages = base.join(".venv/lib/python3.99/site-packages");
+        for folder in [&admin, &tree, &packages] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let link = tree.join(".git");
+        std::fs::write(admin.join("gitdir"), link.to_str().unwrap()).unwrap();
+        std::fs::write(&link, format!("gitdir: {}\n", admin.display())).unwrap();
+        std::fs::write(packages.join("lent.py"), "WORD = 'from the venv'\n").unwrap();
+        std::fs::write(tree.join("own.py"), "").unwrap();
+        let (ctx, _g) = ctx_for(&base);
+        let code = "import lent, own; print(lent.WORD); open(lent.__file__, 'w')";
+        let failed = ProcessExec::new(Arc::new(policy))
+            .execute(
+                &ctx,
+                serde_json::json!({
+                    "program": "python3", "args": ["-c", code],
+                    "workingDirectory": "trees/a", "sandboxProfile": "TEST",
+                }),
+            )
+            .await
+            .expect_err("the lent packages must not be writable");
+        let out = failed.output.unwrap();
+        assert!(
+            out["stdout"].as_str().unwrap().contains("from the venv"),
+            "{out}"
+        );
+        assert!(
+            out["stderr"].as_str().unwrap().contains("Read-only"),
+            "{out}"
+        );
+        assert!(!tree.join("__pycache__").exists());
+    }
+
+    #[test]
+    fn folders_of_dead_workers_are_removed_and_others_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = format!("cos-{:x}-1", std::process::id());
+        for name in ["cos-7fffffff-1", &live, "cos-x-1", "other"] {
+            std::fs::create_dir_all(dir.path().join(name).join("in")).unwrap();
+        }
+        remove_orphaned_folders(dir.path());
+        assert!(!dir.path().join("cos-7fffffff-1").exists());
+        for name in [&live, "cos-x-1", "other"] {
+            assert!(dir.path().join(name).exists(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_cannot_grow_past_the_limit_of_its_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _g) = ctx_for(dir.path());
+        // The space is only named, not used: nothing is written.
+        let payload = serde_json::json!({ "program": "fixture", "args": ["grow-file", "big", "257"], "sandboxProfile": "SCRIPT" });
+        let refused = format!("{:?}", capability().execute(&ctx, payload).await);
+        assert!(refused.contains("DiskLimitExceeded"), "{refused}");
+    }
+
+    #[tokio::test]
+    #[ignore = "host stress test: run with --ignored in a disposable VM"]
+    async fn a_script_cannot_fill_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _g) = ctx_for(dir.path());
+        let free = || {
+            nix::sys::statvfs::statvfs("/tmp")
+                .unwrap()
+                .blocks_available()
+        };
+        let before = free();
+        for how in ["keep", "unlink"] {
+            let payload = serde_json::json!({ "program": "fixture", "args": ["fill-disk", how], "sandboxProfile": "SCRIPT" });
+            let killed = format!("{:?}", capability().execute(&ctx, payload).await);
+            assert!(killed.contains("DiskLimitExceeded"), "{how}: {killed}");
+            assert!(
+                free() + (64 << 20) / 4096 > before,
+                "{how}: the space came back"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "host stress test: run with --ignored in a disposable VM"]
+    async fn a_script_cannot_use_more_memory_or_processes_than_its_profile_allows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _g) = ctx_for(dir.path());
+        let run = |args: [&str; 2]| {
+            let payload = serde_json::json!({ "program": "fixture", "args": args, "sandboxProfile": "SCRIPT" });
+            let ctx = &ctx;
+            async move { format!("{:?}", capability().execute(ctx, payload).await) }
+        };
+        let memory = run(["allocate-memory", "2048"]).await;
+        assert!(memory.contains("memory limit"), "{memory}");
+        assert!(!memory.contains("ALLOCATED_ALL"), "{memory}");
+        let forks = run(["fork-until-refused", "200"]).await;
+        let spawned: u32 = forks
+            .split("SPAWNED ")
+            .nth(1)
+            .and_then(|rest| {
+                rest.split(|c: char| !c.is_ascii_digit())
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .unwrap_or_else(|| panic!("{forks}"));
+        assert!(spawned < 64, "{forks}");
     }
 
     #[tokio::test]

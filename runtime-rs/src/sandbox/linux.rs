@@ -39,13 +39,14 @@
 //! 3. join the cgroup — BEFORE the network namespace, because writing to
 //!    `cgroup.procs` requires access to the cgroup filesystem as the real
 //!    user, and before `exec` so the limits bind the program itself.
-//! 4. `unshare(CLONE_NEWUSER|CLONE_NEWNET)` — after the cgroup join, because
+//! 4. `unshare(CLONE_NEWUSER|CLONE_NEWNET|CLONE_NEWPID)` — after the cgroup join, because
 //!    entering a user namespace changes which uid the kernel credits for the
 //!    cgroup write.
 //! 5. `landlock_restrict_self` — LAST. Landlock is irreversible and would
 //!    otherwise deny the `/proc` and cgroup writes the earlier steps need.
 
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -54,6 +55,7 @@ use tokio::process::Command;
 use super::detect;
 use super::landlock;
 use super::network;
+use super::pidns;
 use super::resources::SandboxCgroup;
 use super::types::{SandboxCapabilities, SandboxError, SandboxPolicy};
 
@@ -71,6 +73,8 @@ pub struct PreparedSandbox {
     uid: u32,
     gid: u32,
     isolate_network: bool,
+    /// NUL-terminated source and target, for the same reason.
+    read_only_mounts: Vec<(Vec<u8>, Vec<u8>)>,
     /// The limits this sandbox was built to enforce, kept so they can be
     /// re-verified immediately before a child is spawned.
     ///
@@ -78,6 +82,8 @@ pub struct PreparedSandbox {
     /// once at creation is not sufficient.
     memory_max_bytes: Option<u64>,
     max_processes: Option<u32>,
+    /// The largest file the program may make.
+    file_max_bytes: Option<u64>,
 }
 
 /// Names the mechanisms in force without printing the ruleset fd or the
@@ -162,6 +168,12 @@ impl PreparedSandbox {
 
     /// Kills every task in the cgroup. A backstop behind the supervisor's
     /// `killpg`, closing the case of a descendant that left the process group.
+    /// The kernel's list of the processes inside.
+    pub fn member_list(&self) -> Option<PathBuf> {
+        let path = self.cgroup_procs.as_ref()?.strip_suffix(b"\0")?;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(path)))
+    }
+
     pub fn kill_all(&self) {
         if let Some(cgroup) = &self.cgroup {
             cgroup.kill_all();
@@ -180,6 +192,8 @@ impl PreparedSandbox {
         let uid = self.uid;
         let gid = self.gid;
         let isolate_network = self.isolate_network;
+        let mounts = self.read_only_mounts.clone();
+        let file_max = self.file_max_bytes;
 
         // SAFETY: every call below is async-signal-safe. No allocation, no
         // locking, no libc facility that takes one — `cgroup_procs` is a
@@ -199,10 +213,22 @@ impl PreparedSandbox {
                 if let Some(path) = &cgroup_procs {
                     write_self_pid_to(path)?;
                 }
-                // 4. Empty network namespace.
+                //    Both limits of a kind: the program cannot raise them again.
+                if let Some(bytes) = file_max {
+                    let limit = libc::rlimit {
+                        rlim_cur: bytes,
+                        rlim_max: bytes,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                // 4. Empty network namespace, and a PID namespace so the
+                //    program cannot signal anything outside its own sandbox.
                 if isolate_network {
-                    network::enter_isolated_network_namespace(uid, gid)
+                    network::enter_isolated_namespaces(uid, gid, &mounts)
                         .map_err(io::Error::from_raw_os_error)?;
+                    pidns::continue_in_new_pid_namespace().map_err(io::Error::from_raw_os_error)?;
                 }
                 // 5. Landlock, irreversible, last.
                 landlock::restrict_self(ruleset_fd).map_err(io::Error::from_raw_os_error)?;
@@ -244,7 +270,6 @@ fn write_self_pid_to(path: &[u8]) -> Result<(), io::Error> {
 /// registry, no dynamic selection and no configuration that picks a backend.
 pub trait SandboxBackend: Send + Sync {
     /// What this backend can really enforce on this host.
-    #[cfg_attr(not(test), allow(dead_code))]
     fn capabilities(&self) -> SandboxCapabilities;
 
     /// Prepares a sandbox for one execution, or refuses.
@@ -393,6 +418,24 @@ impl SandboxBackend for LinuxSandboxBackend {
                 })?;
         }
 
+        let terminated = |path: &std::path::Path| {
+            let mut bytes = path.as_os_str().as_encoded_bytes().to_vec();
+            bytes.push(0);
+            bytes
+        };
+        let mut read_only_mounts = Vec::new();
+        for (source, target) in &policy.filesystem.read_only_mounts {
+            ruleset
+                .allow(source, landlock::read_access_for(source))
+                .map_err(|e| {
+                    SandboxError::SetupFailed(format!(
+                        "granting read access to {}: {e}",
+                        source.display()
+                    ))
+                })?;
+            read_only_mounts.push((terminated(source), terminated(target)));
+        }
+
         /* --- resources -------------------------------------------------- */
         let cgroup = if policy.memory_max_bytes.is_some() || policy.max_processes.is_some() {
             let parent = self.cgroup_parent.as_ref().ok_or_else(|| {
@@ -410,11 +453,7 @@ impl SandboxBackend for LinuxSandboxBackend {
         } else {
             None
         };
-        let cgroup_procs = cgroup.as_ref().map(|c| {
-            let mut bytes = c.procs_file().into_os_string().into_encoded_bytes();
-            bytes.push(0);
-            bytes
-        });
+        let cgroup_procs = cgroup.as_ref().map(|c| terminated(&c.procs_file()));
 
         Ok(PreparedSandbox {
             ruleset,
@@ -423,8 +462,10 @@ impl SandboxBackend for LinuxSandboxBackend {
             uid: unsafe { libc::getuid() },
             gid: unsafe { libc::getgid() },
             isolate_network: true,
+            read_only_mounts,
             memory_max_bytes: policy.memory_max_bytes,
             max_processes: policy.max_processes,
+            file_max_bytes: policy.disk_max_bytes,
         })
     }
 }

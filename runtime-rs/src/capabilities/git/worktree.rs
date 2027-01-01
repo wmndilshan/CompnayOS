@@ -527,6 +527,7 @@ pub mod test_support {
             workspaces: Arc::new(registry),
             cancel: CancelToken::new(),
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
+            output: Default::default(),
         }
     }
 }

@@ -1,27 +1,22 @@
 import { getSql } from "@/lib/db";
 import { newId, isoNow } from "../domain/ids.ts";
-import { generateWrappingKey, last4Of, openFields, sealFields, wrappingKeyFromHex, VAULT_META_ID, type SecretFields } from "./credentials.ts";
+import { loadCredentialKeys, openRow, ownerOf, rekeyCredentials, type CredentialKeys } from "./credential-key.ts";
+import { last4Of, sealFields, type SecretFields } from "./credentials.ts";
 
-/** Real credential vault persistence — AES-sealed secrets in the `credentials`
- *  table, wrapping key stored once in `vault_meta` (generated on first use,
- *  reused after). Genuine encryption, not a demo: plaintext never touches the
- *  DB, and openFields() is only ever called server-side to verify a real
- *  provider connection (see fns.ts's postTestProvider path). */
+/** Stored credentials: sealed with AES-256-GCM under a key that is not in the
+ *  database (credential-key.ts). */
 
-let wrappingKeyHex: string | null = null;
-
-async function getWrappingKey() {
-  const sql = await getSql();
-  if (wrappingKeyHex) return wrappingKeyFromHex(wrappingKeyHex);
-  const rows = await sql`select wrapping_key from vault_meta where id = ${VAULT_META_ID}`;
-  if (rows[0]) {
-    wrappingKeyHex = String(rows[0].wrapping_key);
-    return wrappingKeyFromHex(wrappingKeyHex);
-  }
-  const hex = generateWrappingKey();
-  await sql`insert into vault_meta (id, wrapping_key) values (${VAULT_META_ID}, ${hex})`;
-  wrappingKeyHex = hex;
-  return wrappingKeyFromHex(hex);
+let ready: Promise<CredentialKeys> | null = null;
+export function credentialKeys(): Promise<CredentialKeys> {
+  ready ??= (async () => {
+    const keys = loadCredentialKeys();
+    await rekeyCredentials(await getSql(), keys);
+    return keys;
+  })().catch((error) => {
+    ready = null;
+    throw error;
+  });
+  return ready;
 }
 
 export interface PublicCredential {
@@ -50,22 +45,22 @@ function mapCredential(r: Record<string, unknown>): PublicCredential {
   };
 }
 
-export async function listCredentials(companyId?: string): Promise<PublicCredential[]> {
+export async function listCredentials(companyIds: string[]): Promise<PublicCredential[]> {
   const sql = await getSql();
-  const rows = companyId ? await sql`select * from credentials where company_id = ${companyId} order by created_at desc` : await sql`select * from credentials order by created_at desc`;
+  const rows = await sql`select * from credentials where company_id = any(${companyIds}) order by created_at desc`;
   return rows.map(mapCredential);
 }
 
 export async function createCredential(input: { companyId: string; name: string; provider: string; kind: string; fields: SecretFields }): Promise<PublicCredential> {
-  const key = await getWrappingKey();
-  const sealed = sealFields(input.fields, key);
+  const { current } = await credentialKeys();
+  const id = newId("cred");
+  const sealed = sealFields(input.fields, current.key, ownerOf(id, input.companyId));
   const fieldNames = Object.keys(input.fields);
   const primaryValue = Object.values(input.fields)[0] ?? "";
   const last4 = last4Of(primaryValue);
   const sql = await getSql();
-  const id = newId("cred");
-  await sql`insert into credentials (id, company_id, name, provider, kind, ciphertext, iv, tag, last4, field_names)
-    values (${id}, ${input.companyId}, ${input.name}, ${input.provider}, ${input.kind}, ${sealed.ciphertext}, ${sealed.iv}, ${sealed.tag}, ${last4}, ${JSON.stringify(fieldNames)})`;
+  await sql`insert into credentials (id, company_id, name, provider, kind, ciphertext, iv, tag, last4, field_names, key_id)
+    values (${id}, ${input.companyId}, ${input.name}, ${input.provider}, ${input.kind}, ${sealed.ciphertext}, ${sealed.iv}, ${sealed.tag}, ${last4}, ${JSON.stringify(fieldNames)}, ${current.id})`;
   return { id, companyId: input.companyId, name: input.name, provider: input.provider, kind: input.kind, last4, fieldNames, createdAt: isoNow(), lastUsedAt: null };
 }
 
@@ -79,11 +74,11 @@ export async function deleteCredential(id: string): Promise<void> {
  *  client). Marks last_used_at so the UI can show genuine usage, not a fake
  *  "tested" claim with no real check behind it. */
 export async function openCredential(id: string): Promise<SecretFields | null> {
+  const keys = await credentialKeys(); // may seal the row again, so first
   const sql = await getSql();
   const rows = await sql`select * from credentials where id = ${id}`;
   if (!rows[0]) return null;
-  const key = await getWrappingKey();
-  const fields = openFields({ ciphertext: String(rows[0].ciphertext), iv: String(rows[0].iv), tag: String(rows[0].tag) }, key);
+  const fields = openRow(rows[0], keys);
   await sql`update credentials set last_used_at = ${isoNow()} where id = ${id}`;
   return fields;
 }

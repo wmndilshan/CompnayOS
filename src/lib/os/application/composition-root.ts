@@ -14,12 +14,21 @@ import {
   pgliteJobStore,
   loadSkillResolutionContext,
   listActiveAgentRuns,
+  loadReplacementCandidates,
   listExpiredPendingApprovals,
   tryClaimSchedule,
 } from "../infrastructure/store.ts";
 import { AgentRuntime } from "./runtime.ts";
 import { ToolExecutionRuntime } from "./tool-execution.ts";
-import { runtimeToolRegistry } from "../ports/tool-registry.ts";
+import { createCodeToolRegistry } from "./code-tools.ts";
+import { createEditToolRegistry } from "./edit-tools.ts";
+import { createOrgToolRegistry } from "./org-tools.ts";
+import { propose } from "../infrastructure/knowledge-store.ts";
+import { missionDeps } from "../infrastructure/mission-store.ts";
+import { loadPatchBody, WorkspaceManager } from "../infrastructure/workspace-manager.ts";
+import { sqlAgentSessionStore } from "../infrastructure/agent-session-store.ts";
+import { createDeveloperToolRegistry } from "./developer-tool-runtime.ts";
+import { SqlCodingWorkspaceStore, SqlRepositoryToolConfigStore } from "../infrastructure/developer-tool-store.ts";
 import { CheckpointProcessor } from "./checkpoints.ts";
 import { Mailbox } from "./mailbox.ts";
 import { AuthorityGate } from "./authority-gate.ts";
@@ -27,7 +36,7 @@ import { SkillRuntime } from "./skill-runtime.ts";
 import { ApprovalRuntime } from "./approval-runtime.ts";
 import { HealthRuntime } from "./health-runtime.ts";
 import { RuntimeSupervisor } from "./runtime-supervisor.ts";
-import { AgentResourceManager, noCandidates } from "./agent-resource-manager.ts";
+import { AgentResourceManager } from "./agent-resource-manager.ts";
 import { JobQueue } from "./job-queue.ts";
 import { JobWorker } from "./job-worker.ts";
 import { MapJobHandlerRegistry } from "./job-registry.ts";
@@ -40,31 +49,11 @@ export const skillRuntime = new SkillRuntime(pgliteSkillRuntimeStore);
 export const approvalRuntime = new ApprovalRuntime(pgliteApprovalStore, authorityGate);
 export const checkpointProcessor = new CheckpointProcessor(pgliteControlStore, mailbox, authorityGate, approvalRuntime);
 export const agentRuntime = new AgentRuntime(pgliteRuntimeStore, skillRuntime, approvalRuntime);
-async function resolveSkillContextForRun(run: import("../domain/runtime-types.ts").AgentRun) {
+export async function resolveSkillContextForRun(run: import("../domain/runtime-types.ts").AgentRun) {
   const context = await loadSkillResolutionContext(run);
   return context ? { ...context, taskHint: "" } : null;
 }
 export const healthRuntime = new HealthRuntime(pgliteHealthStore);
-export const toolExecutionRuntime = new ToolExecutionRuntime(
-  pgliteToolExecutionStore,
-  runtimeToolRegistry,
-  checkpointProcessor,
-  approvalRuntime,
-  skillRuntime,
-  resolveSkillContextForRun,
-  healthRuntime,
-);
-/** Candidate discovery is a documented gap (Phase D Slice 7 §26/§28): no
- *  real cross-agent candidate loader is wired yet, so reassignment always
- *  falls back to the same agent until a future slice connects this to real
- *  agent/team/skill discovery. */
-export const agentResourceManager = new AgentResourceManager(noCandidates);
-export const runtimeSupervisor = new RuntimeSupervisor(pgliteRuntimeStore, pgliteHealthStore, agentRuntime, checkpointProcessor, agentResourceManager);
-
-/** Durable background jobs (Phase D Slice 8). jobQueue is the enqueue-side
- *  API; jobRegistry/jobWorker are the execution side. Registered handlers
- *  call straight into the existing, unmodified runtime modules above — the
- *  job layer schedules, it never grants authority (§55). */
 /** ExecutionRuntimePort (Phase D Slice 9). EXECUTION_RUNTIME picks the
  *  adapter: `local` (default, in-process TypeScript) or `rust-grpc` (the
  *  worker in runtime-rs/). Nothing above this line knows which one it got —
@@ -73,6 +62,48 @@ export const runtimeSupervisor = new RuntimeSupervisor(pgliteRuntimeStore, pglit
 export const executionRuntimeMode = resolveExecutionRuntimeMode();
 export const executionRuntime = createExecutionRuntime();
 
+const workspaces = new SqlCodingWorkspaceStore();
+const codeTools = createCodeToolRegistry({ execution: executionRuntime, workspaces });
+const editTools = createEditToolRegistry({ execution: executionRuntime, workspaces });
+/** lint/test/build run repository programs. Each still needs a command that an
+ *  operator stored for the repository, and a worker whose sandbox is complete:
+ *  without the unit in docs/sandbox-security.md §13b it refuses every one. */
+const developerTools = createDeveloperToolRegistry({
+  execution: executionRuntime,
+  workspaces,
+  config: new SqlRepositoryToolConfigStore(),
+  audit: pgliteToolExecutionStore,
+});
+export const workspaceManager = new WorkspaceManager(executionRuntime);
+const orgTools = createOrgToolRegistry({
+  ...missionDeps,
+  mailbox,
+  loadSession: sqlAgentSessionStore.load,
+  authorizeAssignment: (input) => authorityGate.authorizeAssignment(input),
+  fileHash: (runId, path) => workspaceManager.fileHash(runId, path),
+  proposeKnowledge: propose,
+  applyPatch: async (runId, sha256) => workspaceManager.applyToRun(runId, await loadPatchBody(sha256)),
+});
+export const toolRegistry = {
+  getAdapter: (toolId: string) => codeTools.getAdapter(toolId) ?? editTools.getAdapter(toolId) ?? developerTools.getAdapter(toolId) ?? orgTools.getAdapter(toolId),
+};
+export const toolExecutionRuntime = new ToolExecutionRuntime(
+  pgliteToolExecutionStore,
+  toolRegistry,
+  checkpointProcessor,
+  approvalRuntime,
+  skillRuntime,
+  resolveSkillContextForRun,
+  healthRuntime,
+);
+/** Replacements come from the same company, with the same role. */
+export const agentResourceManager = new AgentResourceManager(loadReplacementCandidates);
+export const runtimeSupervisor = new RuntimeSupervisor(pgliteRuntimeStore, pgliteHealthStore, agentRuntime, checkpointProcessor, agentResourceManager);
+
+/** Durable background jobs (Phase D Slice 8). jobQueue is the enqueue-side
+ *  API; jobRegistry/jobWorker are the execution side. Registered handlers
+ *  call straight into the existing, unmodified runtime modules above — the
+ *  job layer schedules, it never grants authority (§55). */
 export const jobQueue = new JobQueue(pgliteJobStore);
 export const jobRegistry = new MapJobHandlerRegistry();
 jobRegistry.register(

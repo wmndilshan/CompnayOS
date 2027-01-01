@@ -43,6 +43,9 @@ function pgliteBootstrapPlugin(): Plugin {
         if (typeof mod.ensureDbReady === "function") {
           await mod.ensureDbReady();
         }
+        // Unfinished runs go on after a restart, before anyone opens a page.
+        const { agentDriver } = (await server.ssrLoadModule("/src/lib/os/application/agent-driver.ts")) as { agentDriver: () => unknown };
+        agentDriver();
       } catch (err) {
         console.error("[app-builder] DB bootstrap failed:", err);
         throw err;

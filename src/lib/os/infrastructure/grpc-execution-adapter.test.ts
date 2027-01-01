@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, before, describe, it } from "node:test";
+import { workerClientOptions } from "./worker-token.ts";
 import { GrpcRustExecutionAdapter } from "./grpc-execution-adapter.ts";
 import { LocalTsExecutionAdapter } from "./local-execution-adapter.ts";
 import { createTestRecordStore } from "./execution-record-test-store.ts";
@@ -301,9 +302,14 @@ describe("protocol version mismatch (§62)", () => {
       oneofs: true,
     });
     const pkg = grpc.loadPackageDefinition(definition) as never as {
-      companyos: { execution: { v1: { ExecutionRuntime: new (a: string, c: unknown) => Record<string, Function> } } };
+      companyos: { execution: { v1: { ExecutionRuntime: new (a: string, c: unknown, o?: unknown) => Record<string, Function> } } };
     };
-    const client = new pkg.companyos.execution.v1.ExecutionRuntime(`127.0.0.1:${port}`, grpc.credentials.createInsecure());
+    const stranger = new pkg.companyos.execution.v1.ExecutionRuntime(`127.0.0.1:${port}`, grpc.credentials.createInsecure());
+    const refusal = await new Promise<{ code?: number } | null>((resolvePromise) => stranger.Health({ protocolVersion: 0 }, (err: { code?: number } | null) => resolvePromise(err)));
+    (stranger as unknown as { close(): void }).close();
+    assert.equal(refusal?.code, grpc.status.UNAUTHENTICATED, "a caller without the worker's token gets nothing");
+
+    const client = new pkg.companyos.execution.v1.ExecutionRuntime(`127.0.0.1:${port}`, grpc.credentials.createInsecure(), workerClientOptions(`127.0.0.1:${port}`));
 
     const response = await new Promise<{ status: string; error?: { code: string }; outputJson: string }>((resolvePromise, rejectPromise) => {
       client.Execute(

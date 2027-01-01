@@ -10,6 +10,7 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as ConsoleRouteImport } from './routes/_console'
+import { Route as LoginRouteImport } from './routes/login'
 import { Route as ConsoleIndexRouteImport } from './routes/_console/index'
 import { Route as ConsoleAgentsRouteImport } from './routes/_console/agents'
 import { Route as ConsoleApprovalsRouteImport } from './routes/_console/approvals'
@@ -20,16 +21,24 @@ import { Route as ConsoleDepartmentsRouteImport } from './routes/_console/depart
 import { Route as ConsoleHealthRouteImport } from './routes/_console/health'
 import { Route as ConsoleJobsRouteImport } from './routes/_console/jobs'
 import { Route as ConsoleOrganizationsRouteImport } from './routes/_console/organizations'
+import { Route as ConsoleRepositoriesRouteImport } from './routes/_console/repositories'
 import { Route as ConsoleRunsRouteImport } from './routes/_console/runs'
 import { Route as ConsoleTeamsRouteImport } from './routes/_console/teams'
-import { Route as ConsoleAgentsAgentIdRouteImport } from './routes/_console/agents.$agentId'
-import { Route as ConsoleCompaniesCompanyIdRouteImport } from './routes/_console/companies.$companyId'
-import { Route as ConsoleRunsRunIdRouteImport } from './routes/_console/runs.$runId'
+import { Route as ConsoleAgentsAgentIdRouteImport } from './routes/_console/agents_.$agentId'
+import { Route as ConsoleCompaniesCompanyIdRouteImport } from './routes/_console/companies_.$companyId'
+import { Route as ConsoleRunsRunIdRouteImport } from './routes/_console/runs_.$runId'
 import { Route as ConsoleSettingsCredentialsRouteImport } from './routes/_console/settings.credentials'
+import { Route as ConsoleSettingsMembersRouteImport } from './routes/_console/settings.members'
 import { Route as ConsoleSettingsProvidersRouteImport } from './routes/_console/settings.providers'
+import { Route as ApiAuthSplatRouteImport } from './routes/api/auth/$'
 
 const ConsoleRoute = ConsoleRouteImport.update({
   id: '/_console',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const LoginRoute = LoginRouteImport.update({
+  id: '/login',
+  path: '/login',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ConsoleIndexRoute = ConsoleIndexRouteImport.update({
@@ -82,6 +91,11 @@ const ConsoleOrganizationsRoute = ConsoleOrganizationsRouteImport.update({
   path: '/organizations',
   getParentRoute: () => ConsoleRoute,
 } as any)
+const ConsoleRepositoriesRoute = ConsoleRepositoriesRouteImport.update({
+  id: '/repositories',
+  path: '/repositories',
+  getParentRoute: () => ConsoleRoute,
+} as any)
 const ConsoleRunsRoute = ConsoleRunsRouteImport.update({
   id: '/runs',
   path: '/runs',
@@ -93,20 +107,20 @@ const ConsoleTeamsRoute = ConsoleTeamsRouteImport.update({
   getParentRoute: () => ConsoleRoute,
 } as any)
 const ConsoleAgentsAgentIdRoute = ConsoleAgentsAgentIdRouteImport.update({
-  id: '/$agentId',
-  path: '/$agentId',
-  getParentRoute: () => ConsoleAgentsRoute,
+  id: '/agents_/$agentId',
+  path: '/agents/$agentId',
+  getParentRoute: () => ConsoleRoute,
 } as any)
 const ConsoleCompaniesCompanyIdRoute =
   ConsoleCompaniesCompanyIdRouteImport.update({
-    id: '/$companyId',
-    path: '/$companyId',
-    getParentRoute: () => ConsoleCompaniesRoute,
+    id: '/companies_/$companyId',
+    path: '/companies/$companyId',
+    getParentRoute: () => ConsoleRoute,
   } as any)
 const ConsoleRunsRunIdRoute = ConsoleRunsRunIdRouteImport.update({
-  id: '/$runId',
-  path: '/$runId',
-  getParentRoute: () => ConsoleRunsRoute,
+  id: '/runs_/$runId',
+  path: '/runs/$runId',
+  getParentRoute: () => ConsoleRoute,
 } as any)
 const ConsoleSettingsCredentialsRoute =
   ConsoleSettingsCredentialsRouteImport.update({
@@ -114,76 +128,99 @@ const ConsoleSettingsCredentialsRoute =
     path: '/settings/credentials',
     getParentRoute: () => ConsoleRoute,
   } as any)
+const ConsoleSettingsMembersRoute = ConsoleSettingsMembersRouteImport.update({
+  id: '/settings/members',
+  path: '/settings/members',
+  getParentRoute: () => ConsoleRoute,
+} as any)
 const ConsoleSettingsProvidersRoute =
   ConsoleSettingsProvidersRouteImport.update({
     id: '/settings/providers',
     path: '/settings/providers',
     getParentRoute: () => ConsoleRoute,
   } as any)
+const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
+  id: '/api/auth/$',
+  path: '/api/auth/$',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof ConsoleIndexRoute
-  '/agents': typeof ConsoleAgentsRouteWithChildren
+  '/login': typeof LoginRoute
+  '/agents': typeof ConsoleAgentsRoute
   '/approvals': typeof ConsoleApprovalsRoute
   '/audit': typeof ConsoleAuditRoute
   '/authority': typeof ConsoleAuthorityRoute
-  '/companies': typeof ConsoleCompaniesRouteWithChildren
+  '/companies': typeof ConsoleCompaniesRoute
   '/departments': typeof ConsoleDepartmentsRoute
   '/health': typeof ConsoleHealthRoute
   '/jobs': typeof ConsoleJobsRoute
   '/organizations': typeof ConsoleOrganizationsRoute
-  '/runs': typeof ConsoleRunsRouteWithChildren
+  '/repositories': typeof ConsoleRepositoriesRoute
+  '/runs': typeof ConsoleRunsRoute
   '/teams': typeof ConsoleTeamsRoute
   '/agents/$agentId': typeof ConsoleAgentsAgentIdRoute
   '/companies/$companyId': typeof ConsoleCompaniesCompanyIdRoute
   '/runs/$runId': typeof ConsoleRunsRunIdRoute
   '/settings/credentials': typeof ConsoleSettingsCredentialsRoute
+  '/settings/members': typeof ConsoleSettingsMembersRoute
   '/settings/providers': typeof ConsoleSettingsProvidersRoute
+  '/api/auth/$': typeof ApiAuthSplatRoute
 }
 export interface FileRoutesByTo {
-  '/agents': typeof ConsoleAgentsRouteWithChildren
+  '/login': typeof LoginRoute
+  '/agents': typeof ConsoleAgentsRoute
   '/approvals': typeof ConsoleApprovalsRoute
   '/audit': typeof ConsoleAuditRoute
   '/authority': typeof ConsoleAuthorityRoute
-  '/companies': typeof ConsoleCompaniesRouteWithChildren
+  '/companies': typeof ConsoleCompaniesRoute
   '/departments': typeof ConsoleDepartmentsRoute
   '/health': typeof ConsoleHealthRoute
   '/jobs': typeof ConsoleJobsRoute
   '/organizations': typeof ConsoleOrganizationsRoute
-  '/runs': typeof ConsoleRunsRouteWithChildren
+  '/repositories': typeof ConsoleRepositoriesRoute
+  '/runs': typeof ConsoleRunsRoute
   '/teams': typeof ConsoleTeamsRoute
   '/': typeof ConsoleIndexRoute
   '/agents/$agentId': typeof ConsoleAgentsAgentIdRoute
   '/companies/$companyId': typeof ConsoleCompaniesCompanyIdRoute
   '/runs/$runId': typeof ConsoleRunsRunIdRoute
   '/settings/credentials': typeof ConsoleSettingsCredentialsRoute
+  '/settings/members': typeof ConsoleSettingsMembersRoute
   '/settings/providers': typeof ConsoleSettingsProvidersRoute
+  '/api/auth/$': typeof ApiAuthSplatRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/_console': typeof ConsoleRouteWithChildren
-  '/_console/agents': typeof ConsoleAgentsRouteWithChildren
+  '/login': typeof LoginRoute
+  '/_console/agents': typeof ConsoleAgentsRoute
   '/_console/approvals': typeof ConsoleApprovalsRoute
   '/_console/audit': typeof ConsoleAuditRoute
   '/_console/authority': typeof ConsoleAuthorityRoute
-  '/_console/companies': typeof ConsoleCompaniesRouteWithChildren
+  '/_console/companies': typeof ConsoleCompaniesRoute
   '/_console/departments': typeof ConsoleDepartmentsRoute
   '/_console/health': typeof ConsoleHealthRoute
   '/_console/jobs': typeof ConsoleJobsRoute
   '/_console/organizations': typeof ConsoleOrganizationsRoute
-  '/_console/runs': typeof ConsoleRunsRouteWithChildren
+  '/_console/repositories': typeof ConsoleRepositoriesRoute
+  '/_console/runs': typeof ConsoleRunsRoute
   '/_console/teams': typeof ConsoleTeamsRoute
   '/_console/': typeof ConsoleIndexRoute
-  '/_console/agents/$agentId': typeof ConsoleAgentsAgentIdRoute
-  '/_console/companies/$companyId': typeof ConsoleCompaniesCompanyIdRoute
-  '/_console/runs/$runId': typeof ConsoleRunsRunIdRoute
+  '/_console/agents_/$agentId': typeof ConsoleAgentsAgentIdRoute
+  '/_console/companies_/$companyId': typeof ConsoleCompaniesCompanyIdRoute
+  '/_console/runs_/$runId': typeof ConsoleRunsRunIdRoute
   '/_console/settings/credentials': typeof ConsoleSettingsCredentialsRoute
+  '/_console/settings/members': typeof ConsoleSettingsMembersRoute
   '/_console/settings/providers': typeof ConsoleSettingsProvidersRoute
+  '/api/auth/$': typeof ApiAuthSplatRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
     | '/'
+    | '/login'
     | '/agents'
     | '/approvals'
     | '/audit'
@@ -193,15 +230,19 @@ export interface FileRouteTypes {
     | '/health'
     | '/jobs'
     | '/organizations'
+    | '/repositories'
     | '/runs'
     | '/teams'
     | '/agents/$agentId'
     | '/companies/$companyId'
     | '/runs/$runId'
     | '/settings/credentials'
+    | '/settings/members'
     | '/settings/providers'
+    | '/api/auth/$'
   fileRoutesByTo: FileRoutesByTo
   to:
+    | '/login'
     | '/agents'
     | '/approvals'
     | '/audit'
@@ -211,6 +252,7 @@ export interface FileRouteTypes {
     | '/health'
     | '/jobs'
     | '/organizations'
+    | '/repositories'
     | '/runs'
     | '/teams'
     | '/'
@@ -218,10 +260,13 @@ export interface FileRouteTypes {
     | '/companies/$companyId'
     | '/runs/$runId'
     | '/settings/credentials'
+    | '/settings/members'
     | '/settings/providers'
+    | '/api/auth/$'
   id:
     | '__root__'
     | '/_console'
+    | '/login'
     | '/_console/agents'
     | '/_console/approvals'
     | '/_console/audit'
@@ -231,18 +276,23 @@ export interface FileRouteTypes {
     | '/_console/health'
     | '/_console/jobs'
     | '/_console/organizations'
+    | '/_console/repositories'
     | '/_console/runs'
     | '/_console/teams'
     | '/_console/'
-    | '/_console/agents/$agentId'
-    | '/_console/companies/$companyId'
-    | '/_console/runs/$runId'
+    | '/_console/agents_/$agentId'
+    | '/_console/companies_/$companyId'
+    | '/_console/runs_/$runId'
     | '/_console/settings/credentials'
+    | '/_console/settings/members'
     | '/_console/settings/providers'
+    | '/api/auth/$'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   ConsoleRoute: typeof ConsoleRouteWithChildren
+  LoginRoute: typeof LoginRoute
+  ApiAuthSplatRoute: typeof ApiAuthSplatRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -252,6 +302,13 @@ declare module '@tanstack/react-router' {
       path: ''
       fullPath: '/'
       preLoaderRoute: typeof ConsoleRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/login': {
+      id: '/login'
+      path: '/login'
+      fullPath: '/login'
+      preLoaderRoute: typeof LoginRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/_console/': {
@@ -324,6 +381,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ConsoleOrganizationsRouteImport
       parentRoute: typeof ConsoleRoute
     }
+    '/_console/repositories': {
+      id: '/_console/repositories'
+      path: '/repositories'
+      fullPath: '/repositories'
+      preLoaderRoute: typeof ConsoleRepositoriesRouteImport
+      parentRoute: typeof ConsoleRoute
+    }
     '/_console/runs': {
       id: '/_console/runs'
       path: '/runs'
@@ -338,32 +402,39 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ConsoleTeamsRouteImport
       parentRoute: typeof ConsoleRoute
     }
-    '/_console/agents/$agentId': {
-      id: '/_console/agents/$agentId'
-      path: '/$agentId'
+    '/_console/agents_/$agentId': {
+      id: '/_console/agents_/$agentId'
+      path: '/agents/$agentId'
       fullPath: '/agents/$agentId'
       preLoaderRoute: typeof ConsoleAgentsAgentIdRouteImport
-      parentRoute: typeof ConsoleAgentsRoute
+      parentRoute: typeof ConsoleRoute
     }
-    '/_console/companies/$companyId': {
-      id: '/_console/companies/$companyId'
-      path: '/$companyId'
+    '/_console/companies_/$companyId': {
+      id: '/_console/companies_/$companyId'
+      path: '/companies/$companyId'
       fullPath: '/companies/$companyId'
       preLoaderRoute: typeof ConsoleCompaniesCompanyIdRouteImport
-      parentRoute: typeof ConsoleCompaniesRoute
+      parentRoute: typeof ConsoleRoute
     }
-    '/_console/runs/$runId': {
-      id: '/_console/runs/$runId'
-      path: '/$runId'
+    '/_console/runs_/$runId': {
+      id: '/_console/runs_/$runId'
+      path: '/runs/$runId'
       fullPath: '/runs/$runId'
       preLoaderRoute: typeof ConsoleRunsRunIdRouteImport
-      parentRoute: typeof ConsoleRunsRoute
+      parentRoute: typeof ConsoleRoute
     }
     '/_console/settings/credentials': {
       id: '/_console/settings/credentials'
       path: '/settings/credentials'
       fullPath: '/settings/credentials'
       preLoaderRoute: typeof ConsoleSettingsCredentialsRouteImport
+      parentRoute: typeof ConsoleRoute
+    }
+    '/_console/settings/members': {
+      id: '/_console/settings/members'
+      path: '/settings/members'
+      fullPath: '/settings/members'
+      preLoaderRoute: typeof ConsoleSettingsMembersRouteImport
       parentRoute: typeof ConsoleRoute
     }
     '/_console/settings/providers': {
@@ -373,75 +444,57 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ConsoleSettingsProvidersRouteImport
       parentRoute: typeof ConsoleRoute
     }
+    '/api/auth/$': {
+      id: '/api/auth/$'
+      path: '/api/auth/$'
+      fullPath: '/api/auth/$'
+      preLoaderRoute: typeof ApiAuthSplatRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
-interface ConsoleAgentsRouteChildren {
-  ConsoleAgentsAgentIdRoute: typeof ConsoleAgentsAgentIdRoute
-}
-
-const ConsoleAgentsRouteChildren: ConsoleAgentsRouteChildren = {
-  ConsoleAgentsAgentIdRoute: ConsoleAgentsAgentIdRoute,
-}
-
-const ConsoleAgentsRouteWithChildren = ConsoleAgentsRoute._addFileChildren(
-  ConsoleAgentsRouteChildren,
-)
-
-interface ConsoleCompaniesRouteChildren {
-  ConsoleCompaniesCompanyIdRoute: typeof ConsoleCompaniesCompanyIdRoute
-}
-
-const ConsoleCompaniesRouteChildren: ConsoleCompaniesRouteChildren = {
-  ConsoleCompaniesCompanyIdRoute: ConsoleCompaniesCompanyIdRoute,
-}
-
-const ConsoleCompaniesRouteWithChildren =
-  ConsoleCompaniesRoute._addFileChildren(ConsoleCompaniesRouteChildren)
-
-interface ConsoleRunsRouteChildren {
-  ConsoleRunsRunIdRoute: typeof ConsoleRunsRunIdRoute
-}
-
-const ConsoleRunsRouteChildren: ConsoleRunsRouteChildren = {
-  ConsoleRunsRunIdRoute: ConsoleRunsRunIdRoute,
-}
-
-const ConsoleRunsRouteWithChildren = ConsoleRunsRoute._addFileChildren(
-  ConsoleRunsRouteChildren,
-)
-
 interface ConsoleRouteChildren {
-  ConsoleAgentsRoute: typeof ConsoleAgentsRouteWithChildren
+  ConsoleAgentsRoute: typeof ConsoleAgentsRoute
   ConsoleApprovalsRoute: typeof ConsoleApprovalsRoute
   ConsoleAuditRoute: typeof ConsoleAuditRoute
   ConsoleAuthorityRoute: typeof ConsoleAuthorityRoute
-  ConsoleCompaniesRoute: typeof ConsoleCompaniesRouteWithChildren
+  ConsoleCompaniesRoute: typeof ConsoleCompaniesRoute
   ConsoleDepartmentsRoute: typeof ConsoleDepartmentsRoute
   ConsoleHealthRoute: typeof ConsoleHealthRoute
   ConsoleJobsRoute: typeof ConsoleJobsRoute
   ConsoleOrganizationsRoute: typeof ConsoleOrganizationsRoute
-  ConsoleRunsRoute: typeof ConsoleRunsRouteWithChildren
+  ConsoleRepositoriesRoute: typeof ConsoleRepositoriesRoute
+  ConsoleRunsRoute: typeof ConsoleRunsRoute
   ConsoleTeamsRoute: typeof ConsoleTeamsRoute
   ConsoleIndexRoute: typeof ConsoleIndexRoute
+  ConsoleAgentsAgentIdRoute: typeof ConsoleAgentsAgentIdRoute
+  ConsoleCompaniesCompanyIdRoute: typeof ConsoleCompaniesCompanyIdRoute
+  ConsoleRunsRunIdRoute: typeof ConsoleRunsRunIdRoute
   ConsoleSettingsCredentialsRoute: typeof ConsoleSettingsCredentialsRoute
+  ConsoleSettingsMembersRoute: typeof ConsoleSettingsMembersRoute
   ConsoleSettingsProvidersRoute: typeof ConsoleSettingsProvidersRoute
 }
 
 const ConsoleRouteChildren: ConsoleRouteChildren = {
-  ConsoleAgentsRoute: ConsoleAgentsRouteWithChildren,
+  ConsoleAgentsRoute: ConsoleAgentsRoute,
   ConsoleApprovalsRoute: ConsoleApprovalsRoute,
   ConsoleAuditRoute: ConsoleAuditRoute,
   ConsoleAuthorityRoute: ConsoleAuthorityRoute,
-  ConsoleCompaniesRoute: ConsoleCompaniesRouteWithChildren,
+  ConsoleCompaniesRoute: ConsoleCompaniesRoute,
   ConsoleDepartmentsRoute: ConsoleDepartmentsRoute,
   ConsoleHealthRoute: ConsoleHealthRoute,
   ConsoleJobsRoute: ConsoleJobsRoute,
   ConsoleOrganizationsRoute: ConsoleOrganizationsRoute,
-  ConsoleRunsRoute: ConsoleRunsRouteWithChildren,
+  ConsoleRepositoriesRoute: ConsoleRepositoriesRoute,
+  ConsoleRunsRoute: ConsoleRunsRoute,
   ConsoleTeamsRoute: ConsoleTeamsRoute,
   ConsoleIndexRoute: ConsoleIndexRoute,
+  ConsoleAgentsAgentIdRoute: ConsoleAgentsAgentIdRoute,
+  ConsoleCompaniesCompanyIdRoute: ConsoleCompaniesCompanyIdRoute,
+  ConsoleRunsRunIdRoute: ConsoleRunsRunIdRoute,
   ConsoleSettingsCredentialsRoute: ConsoleSettingsCredentialsRoute,
+  ConsoleSettingsMembersRoute: ConsoleSettingsMembersRoute,
   ConsoleSettingsProvidersRoute: ConsoleSettingsProvidersRoute,
 }
 
@@ -450,6 +503,8 @@ const ConsoleRouteWithChildren =
 
 const rootRouteChildren: RootRouteChildren = {
   ConsoleRoute: ConsoleRouteWithChildren,
+  LoginRoute: LoginRoute,
+  ApiAuthSplatRoute: ApiAuthSplatRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

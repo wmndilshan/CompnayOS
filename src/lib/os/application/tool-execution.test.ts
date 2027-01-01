@@ -11,8 +11,7 @@ import type {
   RuntimeToolAdapter,
   ToolExecution,
   ToolExecutionStorePort,
-  ToolRegistryPort,
-} from "../domain/runtime-types.ts";
+  ToolRegistryPort, RuntimeToolContext } from "../domain/runtime-types.ts";
 
 function fakeEnv() {
   const runs = new Map<string, AgentRun>();
@@ -323,6 +322,35 @@ describe("ToolExecutionRuntime — tool failure is not run failure", () => {
     // AgentRun itself is untouched by a tool failure — Slice 2 keeps the two independent.
     const run = env.runs.get("run_agent_backend");
     assert.equal(run?.state, "EXECUTING");
+  });
+
+  it("keeps what a failed tool printed, passes events on, and can be stopped while it runs", async () => {
+    const env = fakeEnv();
+    env.seedRun("agent_backend");
+    env.seedIdentity("agent_backend", "Backend Engineer", ROLE_TOOLS.backend);
+    const stopped: string[] = [];
+    const registry = {
+      getAdapter: () => ({
+        execute: async (context: RuntimeToolContext) => {
+          context.onEvent?.({ type: "tests", toolExecutionId: context.toolExecutionId! });
+          return { status: "failed" as const, error: { code: "TEST_FAILED", message: "red" }, output: { findings: "a.ts:1: error: no" }, artifacts: ["log 1"] };
+        },
+        cancel: async (id: string) => void stopped.push(id),
+      }),
+    };
+    const runtime = new ToolExecutionRuntime(env.store, registry);
+    let cancelled: Promise<boolean> | undefined;
+    const outcome = await runtime.requestTool({
+      runId: "run_agent_backend",
+      toolId: "test.run",
+      input: {},
+      onEvent: (event) => (cancelled = runtime.cancelTool(event.toolExecutionId)),
+    });
+    assert.equal(await cancelled, true);
+    assert.deepEqual(stopped, [outcome.execution.id]);
+    assert.deepEqual(outcome.execution.result?.output, { findings: "a.ts:1: error: no" });
+    assert.deepEqual(outcome.execution.result?.artifacts, ["log 1"]);
+    assert.equal(await runtime.cancelTool(outcome.execution.id), false, "finished tools cannot be stopped");
   });
 
   it("an adapter returning status: failed produces FAILED with the adapter's own error code preserved in the result", async () => {

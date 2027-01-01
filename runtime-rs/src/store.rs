@@ -25,6 +25,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::capabilities::IdempotencyClass;
+use crate::checkpoint::{self, Checkpointer};
 
 /// Terminal + non-terminal record states (§14). Deliberately small: no
 /// secondary state machine beyond what the execution outcome already needs.
@@ -173,8 +174,9 @@ pub fn now_ms() -> u64 {
 /// is still executed and still reported to the caller — but the *replayable*
 /// record stores a typed marker instead of the blob, because this slice is an
 /// idempotency store, not a blob store. Artifact/reference storage is future
-/// work. 256 KiB comfortably holds every current capability's output.
-pub const MAX_PERSISTED_OUTPUT_BYTES: usize = 256 * 1024;
+/// work. Holds what the developer tools may capture, 512 KiB from each stream,
+/// with room for JSON escapes: a lost response must not lose a test log.
+pub const MAX_PERSISTED_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Error code used when a terminal result was too large to persist. A replay
 /// of such an execution must report that the result is unavailable — it must
@@ -209,6 +211,23 @@ create table if not exists execution_records (
 pub struct SqliteExecutionStore {
     conn: Mutex<Connection>,
     runtime_instance_id: String,
+    durability: Durability,
+    _checkpointer: Option<Checkpointer>,
+}
+
+/// How long the replay copy of a PURE result is kept.
+const KEEP_PURE_MS: u64 = 24 * 3600 * 1000;
+
+fn expire(conn: &Connection) -> Result<usize, StoreError> {
+    conn.execute(
+        "delete from execution_records
+          where idempotency_class = ?1 and state <> 'STARTED' and completed_at_ms < ?2",
+        rusqlite::params![
+            IdempotencyClass::Pure.as_str(),
+            now_ms().saturating_sub(KEEP_PURE_MS) as i64
+        ],
+    )
+    .map_err(|e| StoreError::Unavailable(format!("expiry: {e}")))
 }
 
 /// How hard the store fsyncs (§69).
@@ -226,6 +245,11 @@ pub struct SqliteExecutionStore {
 ///   actually exercise. What it does NOT survive is the machine losing power
 ///   between commit and checkpoint: a terminal record could be lost, and the
 ///   execution would then look like an unknown outcome on retry.
+///
+/// `Full` applies to every operation that changes something. A PURE operation
+/// changes nothing, so losing its record in a power cut only means computing the
+/// answer again; its commits always use `Normal` and skip the two flushes. The
+/// next `Full` commit flushes them too, since they share one log.
 ///
 /// The default is `Full` deliberately. Downgrading is an operator's informed
 /// decision about their hardware, never a silent default chosen for a
@@ -256,6 +280,15 @@ impl Durability {
 }
 
 impl SqliteExecutionStore {
+    /// What opening the store also does, for a worker that stays up for days.
+    pub fn expire_old_results(&self) -> Result<usize, StoreError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StoreError::Unavailable("store lock poisoned".into()))?;
+        expire(&conn)
+    }
+
     /// Opens the store at the default (safest) durability. Tests use this;
     /// `main` goes through `open_with` so the level is always an explicit,
     /// logged decision rather than an implicit one.
@@ -303,6 +336,8 @@ impl SqliteExecutionStore {
         Ok(Self {
             conn: Mutex::new(conn),
             runtime_instance_id: runtime_instance_id.into(),
+            durability: Durability::Full,
+            _checkpointer: None,
         })
     }
 
@@ -322,10 +357,33 @@ impl SqliteExecutionStore {
             .map_err(|e| StoreError::Unavailable(format!("busy_timeout: {e}")))?;
         conn.execute_batch(SCHEMA)
             .map_err(|e| StoreError::Unavailable(format!("schema: {e}")))?;
+        // An expired result may quote source code, so it is overwritten too.
+        conn.pragma_update(None, "secure_delete", "ON")
+            .map_err(|e| StoreError::Unavailable(format!("secure_delete: {e}")))?;
+        expire(&conn)?;
+        let checkpointer = match conn.path().map(std::path::PathBuf::from) {
+            Some(path) if !path.as_os_str().is_empty() => Some(
+                checkpoint::in_background(&conn, &path)
+                    .map_err(|e| StoreError::Unavailable(format!("checkpoint: {e}")))?,
+            ),
+            _ => None,
+        };
         Ok(Self {
             conn: Mutex::new(conn),
             runtime_instance_id: runtime_instance_id.into(),
+            durability,
+            _checkpointer: checkpointer,
         })
+    }
+
+    /// Sets how the next commit on `conn` is flushed, for this class of work.
+    fn flush_for(&self, conn: &Connection, class: IdempotencyClass) -> Result<(), StoreError> {
+        let level = match class {
+            IdempotencyClass::Pure => Durability::Normal,
+            _ => self.durability,
+        };
+        conn.pragma_update(None, "synchronous", level.pragma())
+            .map_err(|e| StoreError::Unavailable(format!("synchronous: {e}")))
     }
 }
 
@@ -395,6 +453,7 @@ impl ExecutionStore for SqliteExecutionStore {
             .conn
             .lock()
             .map_err(|e| StoreError::Unavailable(format!("store lock poisoned: {e}")))?;
+        self.flush_for(&conn, idempotency_class)?;
 
         // The whole race is decided by this one statement: the PRIMARY KEY
         // means exactly one concurrent caller inserts a row, and every other
@@ -466,6 +525,21 @@ impl ExecutionStore for SqliteExecutionStore {
             .conn
             .lock()
             .map_err(|e| StoreError::Unavailable(format!("store lock poisoned: {e}")))?;
+        // From the record itself, so nobody can relax a commit by mislabelling
+        // it. Anything unreadable gets the configured level.
+        let pure = conn
+            .query_row(
+                "select idempotency_class = ?2 from execution_records where execution_id = ?1",
+                rusqlite::params![execution_id, IdempotencyClass::Pure.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        let class = if pure {
+            IdempotencyClass::Pure
+        } else {
+            IdempotencyClass::NonIdempotent
+        };
+        self.flush_for(&conn, class)?;
 
         // Oversized results are replaced by a typed marker rather than stored
         // (§16). The execution still reports its real result to *this* caller;
@@ -550,6 +624,48 @@ impl ExecutionStore for SqliteExecutionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_pure_work_skips_the_flush_and_only_pure_results_expire() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sqlite3");
+        let store = SqliteExecutionStore::open(&path, "one").unwrap();
+        let level = || -> i64 {
+            let conn = store.conn.lock().unwrap();
+            conn.query_row("pragma synchronous", [], |r| r.get(0))
+                .unwrap()
+        };
+        let (normal, full) = (1, 2);
+        store
+            .claim("p", "c", "f", 1, IdempotencyClass::Pure)
+            .unwrap();
+        assert_eq!(level(), normal);
+        store
+            .claim("n", "c", "f", 1, IdempotencyClass::NonIdempotent)
+            .unwrap();
+        assert_eq!(level(), full);
+        let done = RecordOutcome::default();
+        store.complete("p", RecordState::Succeeded, &done).unwrap();
+        assert_eq!(level(), normal);
+        store.complete("n", RecordState::Succeeded, &done).unwrap();
+        assert_eq!(level(), full);
+
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("update execution_records set completed_at_ms = 1", [])
+            .unwrap();
+        store
+            .claim("q", "c", "f", 1, IdempotencyClass::Pure)
+            .unwrap();
+        assert_eq!(store.expire_old_results().unwrap(), 1);
+        assert!(store.load("p").unwrap().is_none());
+        assert!(store.load("q").unwrap().is_some(), "still running");
+        drop(store);
+        let store = SqliteExecutionStore::open(&path, "two").unwrap();
+        assert!(store.load("n").unwrap().is_some());
+    }
 
     fn store() -> SqliteExecutionStore {
         SqliteExecutionStore::open_in_memory("test-instance").unwrap()

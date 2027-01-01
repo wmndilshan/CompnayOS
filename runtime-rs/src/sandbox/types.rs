@@ -64,7 +64,7 @@ impl SandboxCapabilities {
 /// permission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetworkPolicy {
-    /// A network namespace with no interface but a down loopback: no routes,
+    /// A network namespace with no interface but its own loopback: no routes,
     /// no DNS, no TCP, no UDP. Enforced by the kernel, not by intercepting
     /// socket calls in the process.
     Deny,
@@ -105,6 +105,10 @@ pub struct FilesystemPolicy {
     /// where a writable grant would let a sandboxed worktree rewrite the
     /// repository every other workspace shares.
     pub additional_readable_roots: Vec<PathBuf>,
+    /// Files or folders shown read-only at a second place: `(source, target)`.
+    /// For a worktree's `node_modules`, which programs look for by walking up
+    /// from their own files, and for `/etc/hosts`. Only this sandbox sees them.
+    pub read_only_mounts: Vec<(PathBuf, PathBuf)>,
     /// Paths outside the workspace the sandbox may reach, each with the access
     /// it confers. Almost all are read-and-execute (interpreters, shared
     /// libraries, toolchain support files); `/dev` additionally permits
@@ -128,6 +132,9 @@ pub struct SandboxPolicy {
     /// `fork` past this fails with EAGAIN in the child, immediately, in the
     /// kernel. `None` means unconstrained.
     pub max_processes: Option<u32>,
+    /// What one execution may write to the disk, and the size of any single
+    /// file. See [`crate::sandbox::disk`].
+    pub disk_max_bytes: Option<u64>,
 }
 
 impl SandboxPolicy {
@@ -209,11 +216,13 @@ mod tests {
                 writable_root: PathBuf::from("/w"),
                 additional_writable_roots: vec![],
                 additional_readable_roots: vec![],
+                read_only_mounts: vec![],
                 readable_paths: vec![],
             },
             network: NetworkPolicy::Deny,
             memory_max_bytes: mem,
             max_processes: procs,
+            disk_max_bytes: None,
         }
     }
 

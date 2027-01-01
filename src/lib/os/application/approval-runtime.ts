@@ -1,4 +1,7 @@
+import { createHash } from "node:crypto";
 import { newId, isoNow } from "../domain/ids.ts";
+import type { Json } from "../domain/types.ts";
+import { canonicalJson } from "../infrastructure/execution-record.ts";
 import type { ApprovalAuthorizationPort, ApprovalDecisionSource, ApprovalRequest, ApprovalRuntimeStorePort } from "../domain/runtime-types.ts";
 import type { RiskLevel } from "../domain/types.ts";
 
@@ -13,21 +16,17 @@ import type { RiskLevel } from "../domain/types.ts";
 /** Deterministic fingerprint over the concrete action being authorized — an
  *  approval no longer applies if the underlying action materially changed
  *  after the request was made (Phase D Slice 6 §33/§34). Inputs are the ones
- *  that matter to "is this still the same action": tool, path, a redacted
- *  input summary, the run it belongs to, and the skill context that governed
- *  it at request time (so a later skill re-resolution is visible here too). */
+ *  that matter to "is this still the same action": tool, path, the whole
+ *  input, the run it belongs to, and the skill context that governed it at
+ *  request time (so a later skill re-resolution is visible here too). */
 export function computeActionFingerprint(input: {
   toolId: string;
   path: string | null;
-  inputSummary: Record<string, unknown>;
+  input: Record<string, unknown>;
   agentRunId: string;
   skillContextFingerprint: string | null;
 }): string {
-  const sortedInput = Object.keys(input.inputSummary)
-    .sort()
-    .map((k) => `${k}=${JSON.stringify(input.inputSummary[k])}`)
-    .join(",");
-  return [input.toolId, input.path ?? "", sortedInput, input.agentRunId, input.skillContextFingerprint ?? ""].join("::");
+  return createHash("sha256").update(canonicalJson([input.toolId, input.path, input.input, input.agentRunId, input.skillContextFingerprint] as Json)).digest("hex");
 }
 
 export class ApprovalRuntime {
@@ -91,7 +90,7 @@ export class ApprovalRuntime {
     decisionReason?: string | null;
     decisionSource?: ApprovalDecisionSource;
   }): Promise<{ request: ApprovalRequest; authorized: boolean }> {
-    const request = await this.store.loadApprovalRequest(input.requestId);
+    const request = await this.expireIfPastDue(input.requestId);
     if (!request) throw new Error(`ApprovalRequest ${input.requestId} not found`);
 
     // Only PENDING is mutable (Phase D Slice 6 §12) — a second decision on an

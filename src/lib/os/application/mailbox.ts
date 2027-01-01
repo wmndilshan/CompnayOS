@@ -92,6 +92,9 @@ export class Mailbox {
   }
 
   async send(input: {
+    /** Given by a sender that may repeat itself after an interruption: the same
+     *  id is sent once. */
+    id?: string;
     senderId: string;
     recipientId: string;
     type: RuntimeMessageType;
@@ -101,6 +104,8 @@ export class Mailbox {
     agentRunId?: string | null;
     parentMessageId?: string | null;
   }): Promise<RuntimeMessage> {
+    const sent = input.id ? await this.store.loadMessage(input.id) : null;
+    if (sent) return sent;
     // Send-time authorization gate (Phase D Slice 4.5 §17): only COMMAND/
     // DELEGATION-shaped messages are checked (MESSAGE_TYPE_TO_AUTHORITY_ACTION);
     // everything else is unaffected, matching Slice 4's original permissiveness.
@@ -119,7 +124,7 @@ export class Mailbox {
     }
 
     const message: RuntimeMessage = {
-      id: newId("rmsg"),
+      id: input.id ?? newId("rmsg"),
       senderId: input.senderId,
       recipientId: input.recipientId,
       type: input.type,

@@ -178,6 +178,7 @@ capabilities/
 ├── types.rs            Capability trait, CapabilityDescriptor, CapabilityContext,
 │                       CapabilityError, StopReason, IdempotencyClass
 ├── registry.rs         CapabilityRegistry + build() — THE registration point
+├── code/               code.query@1        (PURE) parser, index, resolver, queries
 ├── hash_files.rs       hash.files@1        (PURE)
 ├── repository_scan.rs  repository.scan@1   (PURE)
 └── test_seams.rs       test.delay@1, test.effect-counter@1
@@ -244,6 +245,8 @@ holds. Nothing about readiness is faked.
 | --- | --- | --- | --- |
 | `hash.files` | 1 | `PURE` | sha256 over workspace-scoped files |
 | `repository.scan` | 1 | `PURE` | Bounded read-only structural inspection — see §5.6 |
+| `code.query` | 1 | `PURE` | Symbols, references, search, context, impact and environment for one workspace — see §5.8 |
+| `code.edit` | 1 | `NON_IDEMPOTENT` | Creates, changes or deletes files of one agent worktree, all of them or none — see §5.9 |
 | `test.delay` | 1 | `PURE` (**test seam**) | A genuinely cancellable sleep, existing only to prove cancellation/timeout plumbing crosses the wire. It computes nothing and is unreachable from any tool, skill, workflow, or production job handler. |
 | `test.effect-counter` | 1 | `NON_IDEMPOTENT` (**test seam**) | Atomically increments a counter in a workspace-scoped file — a real, observable side effect, existing solely to *prove* duplicate suppression: if dedup fails, the counter says so, and no assertion about response counts can paper over it. |
 
@@ -257,8 +260,9 @@ holds. Nothing about readiness is faked.
 
 **Slice 12 added no effectful capability. Slice 13 added exactly one:**
 `process.exec`. **Slice 14 added exactly two more:** the worktree
-create/remove pair. The effectful production surface is therefore exactly
-`process.exec`, `git.worktree.create` and `git.worktree.remove` — an
+create/remove pair. `code.edit` came later. The effectful production surface is
+therefore exactly `process.exec`, `code.edit`, `git.worktree.create` and
+`git.worktree.remove` — an
 enumerable list a test asserts against, so a new effectful capability requires
 a deliberate, reviewed edit.
 
@@ -432,6 +436,141 @@ large it is. That is a real if small disclosure, which is why it is opt-in — a
 why a canary test asserts a real secret **value** never appears in the response
 or the execution-record store under **either** setting.
 
+### 5.8 `code.query`: code intelligence
+
+Input is `{ "op": …, … }`. On the shared worktree root it also needs
+`worktreeId`, which the control plane sets from the run and an agent cannot
+supply.
+
+| `op` | Answers | Agent tool |
+| --- | --- | --- |
+| `symbols` | where a name is defined | `lsp.definition` |
+| `references` | where it is used; `path` and `line` narrow it to one definition | `lsp.references` |
+| `callers` | who calls it, up to 5 calls away | `code.callers` |
+| `callees` | what it calls | `code.callees` |
+| `implementations` | implementations and overrides | `code.implementations` |
+| `search` | lines containing exact text | `search.grep` |
+| `context` | the most relevant sections within a token budget | `rag.pack` |
+| `outline` | what a file defines, imports and is imported by | `code.outline` |
+| `impact` | dependent files and tests | `code.impact` |
+| `read` | the text of an indexed file, with the hash an edit must name | `file.read` |
+| `hover` | the type of a name | `lsp.hover` |
+| `diagnostics` | errors in some files and in what imports them | `lsp.diagnostics` |
+| `rename` | what a rename would change; changes nothing itself | `code.rename` |
+| `environment` | package managers, commands, config files and services, each with its source file, plus which programs this worker may run and what confines them | `code.environment` |
+
+**Freshness.** File change notifications say which paths to look at again, and a
+full walk every 5 minutes catches what they miss. Two changes are seen only by
+that walk: writes through a memory map, and writes through a hard link outside
+the workspace. `context` also checks each file's hash before quoting it.
+
+**Sharing.** Analysis is stored per content hash, so a second worktree, a rename
+or a branch switch parses only content never seen before. Results are always
+joined through the caller's own file list. One thing is shared: word-rarity
+statistics used for ranking cover the whole index.
+
+**Never read.** Hidden, git-ignored and secret-named files (the rule `git.diff`
+uses, which includes `credentials.*` source files), files over 1 MiB, and
+anything reached through a symlink. Tool results say how many were withheld.
+
+**Certainty.** Every reference, caller and callee is labelled:
+
+- `exact`: scopes, imports or a declared type lead to one definition.
+- `likely`: it depends on something the code does not state, such as a call
+  through a base class that a subclass may override.
+- `possible`: only the name matches.
+
+**Two ways to an answer.** The index alone does name binding with declared types.
+It is always there, covers every language, and misses many members whose type is
+only inferred. For TypeScript and JavaScript the worker can also ask the
+TypeScript compiler, which `references`, `implementations`, and the first step of
+`callers` and `impact` do for up to 5 definitions; `hover`, `rename` and
+`diagnostics` need it. When it could not answer, the answer has
+`compiler: { answered, skipped, reason }` and rests on the index instead.
+`rename` never falls back: it refuses.
+
+The compiler is on when `EXECUTION_RUNTIME_TYPESCRIPT` names the `lib` folder of a
+TypeScript package that the operator chose. One runs per worktree, at most
+`EXECUTION_RUNTIME_COMPILERS` (default 2) at once, each in the sandbox's
+`LANGUAGE_SERVER` profile (1.5 GiB, no network, nothing of the repository
+writable) and stopped after 5 idle minutes. It takes 2 to
+9 seconds to load a repository, and up to half a minute when `node_modules` is not
+in the disk cache. Questions that the index can answer wait 10 seconds for that at
+most, then answer from the index and say so. When all compilers are taken they do
+not wait at all. `hover`, `rename` and `diagnostics` need the compiler and wait up
+to 25 seconds. It sees only the files the index lists. The exceptions are `package.json` and
+`tsconfig*.json` files, which only steer how imports resolve, and dependencies:
+the worktree's own `node_modules`, or else that of the repository the worktree
+belongs to, if that repository is registered in `EXECUTION_RUNTIME_WORKSPACES` and
+its git data names the worktree. Without dependencies, `diagnostics` reports
+errors that are not there and says that imports have no types.
+
+Python and Rust are bound by the index only; "no exact references" does not prove
+that a member is unused there. Go is matched by name only. A name with more than
+20 definitions is listed by spelling, and its callers and impact are not followed;
+the answer says so.
+
+`diagnostics` checks files that mention what the run changed first, then others
+for 2 seconds, and reports how many it left out. `build.run` is the full check.
+
+**Search by meaning.** With `EXECUTION_RUNTIME_EMBEDDINGS`, `context` also finds code
+whose words differ from the question. The folder holds `model.safetensors` and
+`tokenizer.json` of a static embedding model in the format of model2vec; measured is
+[potion-code-16M-v2](https://huggingface.co/minishlab/potion-code-16M-v2) (MIT, 31 MB).
+It runs inside the worker: no source code leaves the machine, and there is no second
+index. The vectors are rows of the same database, keyed by content, so they follow
+edits like everything else, and a search reads only those of its own workspace. They
+are compared one by one. shortcut: that is linear in the size of a repository; above
+about a million pieces of code an approximate index pays off. If the model cannot be
+loaded, the worker says so in its log and searches by words.
+
+**Storage.** `code-index.sqlite3` next to the execution store. It is a cache, so
+deleting it only costs a re-index. As with every capability, results are also
+kept in the execution store, which therefore holds excerpts of source code.
+
+**Measuring it.** `node --experimental-strip-types
+scripts/eval-code-intelligence.ts <repo>…` reports speed, accuracy against the
+TypeScript compiler, and retrieval quality. `scripts/eval-parallel-agents.ts`
+compares several agents working at once with the same steps one after another.
+`scripts/eval-engineering-tasks.ts <checkout>` runs renames, broken builds and
+team work through the governed tools and has another compiler judge the result.
+
+### 5.9 `code.edit` and the tools that change a worktree
+
+`file.edit`, `file.create`, `file.delete`, `file.apply_patch` and `code.rename` all
+end in one capability, `code.edit`, which works on agent worktrees only.
+
+- Each changed file is named with the hash that `file.read` reported. A file that
+  changed meanwhile is refused, so an edit cannot apply twice or land on text
+  nobody read.
+- All files change or none. If a write fails, the ones before it are put back.
+- `.git`, secret-named files, links, files with several hard links, and files over
+  1 MiB are refused.
+- `ToolExecutionRuntime` checks the path of the request. A tool that touches
+  several files asks the same gateway about each through `authorizePath`, before
+  anything is written.
+- `file.delete` is high risk and waits for a person. `file.apply_patch` refuses
+  deletions, so it cannot be used to avoid that.
+- `code.rename` refuses while the name is used on a value of unknown type, in a
+  string that is exactly the name, or in a class whose base cannot be seen. It
+  lists those places; `acceptUnresolved` goes on without changing them.
+
+**Scripts.** `sandbox.exec` runs a script from an agent under the `SCRIPT` profile:
+it can read its worktree, and write only to a folder that is deleted afterwards.
+With `applyChanges` the script prints a change set, which then goes through the
+same checks as any other edit. JavaScript is always available; Python and Bash
+only when the operator lists them in `EXECUTION_RUNTIME_SCRIPT_INTERPRETERS`
+(`python3,bash`). PowerShell is not supported. A script can read tracked files
+with secret-like names, as `test.run` can; its output is redacted like any other.
+
+**Python projects.** With `python3` listed, `test.run` and the other configured
+checks may use it too (`["python3", "-m", "pytest"]`). Packages come from the
+repository's own `.venv`, which the worktree can read and never write; nothing is
+installed for it. The interpreter is the one found when the worker started, not the
+one in `.venv`, so both must be the same Python version. Bash stays scripts only.
+
+There is no interactive terminal: `terminal.exec` has no adapter.
+
 ---
 
 ## 6. Workspace and path security
@@ -454,12 +593,17 @@ cwd. Both are tested on both sides.
 
 ## 7. Environment and secret isolation
 
-The Rust worker reads exactly three variables and nothing else:
+The Rust worker reads its own `EXECUTION_RUNTIME_*` variables (§11), `PATH` and
+those that locate the user's systemd session. The main ones:
 
 ```text
 EXECUTION_RUNTIME_ADDR              listen address (default 127.0.0.1:50151)
 EXECUTION_RUNTIME_WORKSPACES        id=/abs/path pairs, comma-separated
 EXECUTION_RUNTIME_MAX_CONCURRENCY   permit count (default 8)
+EXECUTION_RUNTIME_TYPESCRIPT        lib folder of a TypeScript package; turns on compiler answers (§5.8)
+EXECUTION_RUNTIME_EMBEDDINGS        folder of an embedding model; turns on search by meaning (§5.8)
+EXECUTION_RUNTIME_COMPILERS         compilers at once (default 2), up to 1.5 GiB each
+EXECUTION_RUNTIME_SCRIPT_INTERPRETERS   python3,bash for sandbox.exec; python3 for checks too (default none)
 ```
 
 It never reads `XAI_API_KEY`, `DATABASE_URL`, a credential encryption key, or a
@@ -942,7 +1086,17 @@ A ~2000x difference, and it dominates a 35 ms `hash.files` execution entirely.
 It is exposed as an explicit operator choice rather than hidden, and an
 unrecognized value means `FULL` so a typo can never quietly weaken durability.
 
-### 14.10 Retention (documented, not built)
+Two rules apply on the Rust side whatever the level. Records of `PURE`
+capabilities are not flushed one by one, because losing one only means running a
+read again. And a background thread moves the log into the database file, so a
+commit does not pay for it. Past 256 MiB of log, writers wait for that thread. This
+is not a hard cap: a first index of 70,000 files let the log reach 1 GB for a while.
+
+### 14.10 Retention (built for `PURE` records only)
+
+The Rust store deletes finished `PURE` records older than 24 hours when it
+opens and every hour after that, and overwrites them on disk, because a query's
+result quotes source code. Nothing else is swept; the rest of this section is still the plan.
 
 Execution records cannot grow forever. This slice deliberately does **not** ship
 a cleanup scheduler; the policy is stated here so the next slice implements a
@@ -1429,6 +1583,8 @@ interface ProcessExecPayload {
   timeoutMs?: number;           // MIN(this, execution deadline) applies
   stdoutLimitBytes?: number;
   stderrLimitBytes?: number;
+  sandboxProfile?: string;      // READ_ONLY_ANALYSIS (default), TEST or SCRIPT
+  stdin?: string;               // at most 256 KiB; absent = closed
 }
 ```
 
@@ -1474,6 +1630,8 @@ pub const PRODUCTION_EXECUTABLE_ALIASES: &[&str] = &["node", "npm", "cargo", "gi
   are absent **by construction**, and a test asserts they never appear.
   `process.exec` takes structured argv precisely so a shell is never in the
   picture; allowlisting an interpreter would hand back every property that buys.
+  An operator can add `python3` and `bash`, but only the `SCRIPT` profile runs
+  them, where the workspace cannot be written (§5.9).
 - `EXECUTION_RUNTIME_PROCESS_EXEC=off` builds a worker that does not register
   the capability at all; a request naming it is then refused as
   `UNSUPPORTED_CAPABILITY` rather than half-configured.
@@ -1510,8 +1668,8 @@ Base environment, and why each entry exists:
 | Name | Value | Why |
 | --- | --- | --- |
 | `PATH` | The directories of the startup-verified allowlist, and nothing else | A child that re-execs a tool by name finds the binary this worker vetted |
-| `HOME` | The **working directory** | Not the worker's real `$HOME`, which holds `~/.ssh`, `~/.aws`, `~/.npmrc`, `~/.cargo/credentials`. Not unset either: tools then fall back to `/` or `getpwuid`, reaching the real home anyway |
-| `TMPDIR` | The **working directory** | Scratch files land inside the workspace, not in a shared `/tmp` this runtime cannot clean up |
+| `HOME` | A new private folder, deleted afterwards | Not the worker's real `$HOME`, which holds `~/.ssh`, `~/.aws`, `~/.npmrc`, `~/.cargo/credentials`. Not unset either: tools then fall back to `/` or `getpwuid`, reaching the real home anyway |
+| `TMPDIR` | The same folder | Scratch files stay out of the work and of a shared `/tmp` |
 | `LANG` | `C.UTF-8` | Deterministic output regardless of host locale |
 
 **The canary proof.** The integration suite starts the real worker with real
@@ -1542,8 +1700,8 @@ test asserts all four stay off the list.
 
 ### 18.8 stdin, stdout, stderr
 
-**stdin is `/dev/null`.** No PTY, no interactive input. A program that reads
-stdin sees immediate EOF rather than blocking forever on a terminal that will
+**stdin is `/dev/null`** unless the spec carries text for it. No PTY, no
+interactive input. A program that reads stdin sees immediate EOF rather than blocking forever on a terminal that will
 never arrive. This is a real V1 constraint, and it is why an interactive tool is
 not usable through this capability.
 
@@ -1563,6 +1721,15 @@ The result reports both what was kept and what was really written:
 set only when bytes were genuinely discarded), and `stdoutBytes` / `stderrBytes`
 (what the child actually emitted), so "how noisy was this program" stays
 answerable after truncation.
+
+**A truncated stream keeps its beginning and its end**, with a marker between
+them, because compilers and test runners print the verdict last.
+
+**Output can be followed live.** `Watch(execution_id)` streams chunks while
+`Execute` is still running. It is a view: it holds at most 1 MiB per execution,
+reports how many bytes a slow reader missed, and its failure never affects the
+execution. The complete result still comes from `Execute`. The control plane
+redacts live chunks as it does stored output.
 
 **UTF-8 is lossy, deterministically.** A program's output is bytes, not text. A
 runtime that panicked — or refused an otherwise-successful execution — because a
@@ -1709,7 +1876,7 @@ What this runtime now genuinely enforces:
 | **how long** it may live | real deadline, real process-group termination | 13 |
 | **how many** run at once | the existing concurrency semaphore | 13 |
 | **what it may read/write** | **Landlock LSM** — one writable root, short read-only list | **15** |
-| **whether it may reach the network** | **network namespace**, no interfaces, no routes | **15** |
+| **whether it may reach the network** | **network namespace**, own loopback only, no routes | **15** |
 | **how much memory** it may use | **cgroup v2 `memory.max`** + `oom.group` | **15** |
 | **how many processes** it may spawn | **cgroup v2 `pids.max`** | **15** |
 
@@ -1727,7 +1894,8 @@ What is still **not** enforced, and therefore still not claimed:
   and systemd ships `Delegate=pids memory`. The wall-clock timeout remains the
   only bound on runtime. This is why **`cpuTimeMs` is still absent from the
   contract** rather than present-and-ignored.
-- ✗ **no disk quota** — a sandbox may fill the filesystem its workspace is on.
+- ✗ **no kernel quota for the sum of written files.** A single file is bounded by
+  the kernel; the sum is measured every 100 ms and ends the program (`sandbox/disk.rs`).
 - ✗ **no `seccomp` syscall filtering.** Deliberately deferred: a policy tight
   enough to matter breaks real `node`/`cargo` workloads, and a loose one blocks
   nothing worth blocking.
@@ -2081,11 +2249,7 @@ workspace depends on, while `refs/`, `config`, `HEAD` and `hooks/` stay
 read-only. That is what stops a hostile worktree from moving a branch,
 rewriting configuration, or planting a hook another workspace would later run.
 
-Unlike `process.exec`, git sandboxes deliberately create **no** workspace-local
-`HOME`/`TMPDIR`. A git root is a real repository whose contents are the thing
-being measured; creating `.companyos-sandbox-home/` inside it would show up as
-untracked in `git status`, be swept into generated patches, and change the
-main-checkout hash that §19.5's protection proof compares.
+Unlike `process.exec`, git gets no `HOME` or `TMPDIR`.
 
 ---
 
@@ -2101,7 +2265,7 @@ In brief:
 | Boundary | Mechanism | Enforced by |
 |---|---|---|
 | Filesystem | Landlock LSM (ABI 1–4) | kernel; inherited across `exec`; irreversible |
-| Network | network namespace, no interfaces | kernel; no route for any protocol |
+| Network | network namespace, own loopback only | kernel; no route for any protocol |
 | Memory | cgroup v2 `memory.max` + `oom.group` | kernel OOM killer |
 | Processes | cgroup v2 `pids.max` | kernel; `fork` refused before a task exists |
 

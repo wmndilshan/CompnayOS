@@ -80,6 +80,13 @@ export const EXECUTION_KINDS = [
   "git.status",
   "git.diff",
   "git.patch.validate",
+  // Commits an approved patch on a new branch. No checkout, no remote.
+  "git.branch.create",
+  // Read-only code intelligence. Rust-only, like the Git family: one index,
+  // not two implementations that must agree.
+  "code.query",
+  // Changes files of one agent worktree, all or none.
+  "code.edit",
   "test.delay",
 ] as const;
 export type ExecutionKind = (typeof EXECUTION_KINDS)[number];
@@ -113,6 +120,17 @@ export interface ExecutionRequest {
    *  when a capability that actually spawns a process implements them. */
   timeoutMs?: number;
   metadata?: ExecutionMetadata;
+  /** Receives process output while the execution runs. A view only: an adapter
+   *  may never call it, chunks can be lost (`droppedBytes`) or, after a
+   *  transport retry, repeat. The result is the complete answer. */
+  onOutput?: (chunk: ExecutionOutputChunk) => void;
+}
+
+export interface ExecutionOutputChunk {
+  stream: "stdout" | "stderr";
+  /** May end inside a line or a character. */
+  data: Uint8Array;
+  droppedBytes: number;
 }
 
 export type ExecutionStatus = "SUCCEEDED" | "FAILED" | "CANCELLED" | "TIMED_OUT";
@@ -164,6 +182,9 @@ export const EXECUTION_ERROR_CODES = [
   "MEMORY_LIMIT_EXCEEDED",
   /** The kernel refused a fork because the sandbox's `pids.max` was reached. */
   "PROCESS_LIMIT_EXCEEDED",
+  /** The process wrote more than its profile allows, or the disk was nearly
+   *  full. In the second case it may not have started. */
+  "DISK_LIMIT_EXCEEDED",
 
   /* --- governed developer tools (Phase D Slice 16) --------------------- */
   /** A supervised process really RAN, was really measured, and exited with a
@@ -259,6 +280,7 @@ export function executionFailureCategory(code: ExecutionErrorCode): JobFailureCa
     case "SANDBOX_UNAVAILABLE":
     case "MEMORY_LIMIT_EXCEEDED":
     case "PROCESS_LIMIT_EXCEEDED":
+    case "DISK_LIMIT_EXCEEDED":
       // None of these become permissible by waiting. A host that cannot
       // isolate now will not a moment later; an identical workload under an
       // identical ceiling exhausts it identically. Re-running is exactly what
@@ -444,6 +466,8 @@ export interface ProcessExecPayload {
    *  pipe keeps draining, so a noisy process is truncated, never deadlocked. */
   stdoutLimitBytes?: number;
   stderrLimitBytes?: number;
+  /** Text the program reads from stdin, at most 256 KiB. Absent means closed. */
+  stdin?: string;
   /** Which NAMED sandbox profile to run under (Slice 15). A name, never a set
    *  of limits: the control plane selects a reviewed posture, it does not
    *  compose one. An unknown name is a typed refusal at the worker, never a
@@ -629,6 +653,17 @@ export interface GitDiffOutput {
    *  or byte limit is a typed `PATCH_TOO_LARGE` failure, never a response
    *  carrying hundreds of megabytes. */
   patch?: string;
+}
+
+/** `git.branch.create`. `conflict` says why the patch no longer fits the
+ *  checkout, when that has moved on from the base. */
+export interface GitBranchCreateOutput {
+  branch: string;
+  commit: string;
+  created: boolean;
+  headCommit: string;
+  staleBase: boolean;
+  conflict: string | null;
 }
 
 /** `git.patch.validate` — validation ONLY.

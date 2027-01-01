@@ -12,7 +12,7 @@
 //!
 //! ## Only profiles with a real caller exist
 //!
-//! Two profiles are defined, and both are used. `ReadOnlyAnalysis` is what a
+//! Every profile here is used. `ReadOnlyAnalysis` is what a
 //! lint/inspect-shaped command gets; `Test` is what a command that must build
 //! and write artefacts gets. A `Build` and a `PatchValidation` profile were
 //! considered and deliberately NOT added: they would today be byte-identical
@@ -41,6 +41,13 @@ pub enum SandboxProfile {
     /// so the limits are wider — but they are still limits, and they are still
     /// kernel-enforced.
     Test,
+    /// A script an agent wrote. Reads the worktree and writes only to a folder
+    /// of its own that is deleted afterwards, so that every change to the code
+    /// goes through `code.edit` and its checks.
+    Script,
+    /// A long-lived compiler that only reads. The worker starts it for itself,
+    /// so no process spec can name it.
+    LanguageServer,
 }
 
 impl SandboxProfile {
@@ -49,6 +56,8 @@ impl SandboxProfile {
         match self {
             SandboxProfile::ReadOnlyAnalysis => "READ_ONLY_ANALYSIS",
             SandboxProfile::Test => "TEST",
+            SandboxProfile::Script => "SCRIPT",
+            SandboxProfile::LanguageServer => "LANGUAGE_SERVER",
         }
     }
 
@@ -66,10 +75,12 @@ impl SandboxProfile {
         match self {
             // 512 MiB: comfortably above any linter or parser on a real
             // repository, far below what a memory bomb needs to hurt the host.
-            SandboxProfile::ReadOnlyAnalysis => Some(512 * 1024 * 1024),
+            SandboxProfile::ReadOnlyAnalysis | SandboxProfile::Script => Some(512 * 1024 * 1024),
             // 2 GiB: a real `cargo test` on a mid-sized crate graph peaks well
             // under this; rustc linking a large binary is the demanding case.
             SandboxProfile::Test => Some(2 * 1024 * 1024 * 1024),
+            // Measured: 400 to 950 MB for repositories of 180 to 1,340 files.
+            SandboxProfile::LanguageServer => Some(1536 * 1024 * 1024),
         }
     }
 
@@ -80,12 +91,23 @@ impl SandboxProfile {
             // room for a thread-per-core runtime on a large machine (threads
             // are tasks and count against pids.max) while stopping a fork bomb
             // almost immediately.
-            SandboxProfile::ReadOnlyAnalysis => Some(64),
+            SandboxProfile::ReadOnlyAnalysis | SandboxProfile::Script => Some(64),
             // A build genuinely fans out: cargo -> rustc -> ld, times the job
             // count, each multi-threaded. 512 is generous enough not to break
             // a real parallel build and still four orders of magnitude below
             // an unbounded fork.
             SandboxProfile::Test => Some(512),
+            SandboxProfile::LanguageServer => Some(64),
+        }
+    }
+
+    /// What one execution may write to the disk.
+    fn disk_max_bytes(self) -> Option<u64> {
+        match self {
+            SandboxProfile::ReadOnlyAnalysis | SandboxProfile::Script => Some(256 * 1024 * 1024),
+            // Build output of a real project, coverage and test databases.
+            SandboxProfile::Test => Some(4 * 1024 * 1024 * 1024),
+            SandboxProfile::LanguageServer => Some(256 * 1024 * 1024),
         }
     }
 
@@ -96,6 +118,7 @@ impl SandboxProfile {
     /// deliberately has no way to reject a path. One path-security
     /// implementation, as established in Slice 12; the sandbox adds OS
     /// enforcement on top of a root that was already proven.
+    #[cfg(test)]
     pub fn to_policy(
         self,
         workspace_root: PathBuf,
@@ -123,6 +146,7 @@ impl SandboxProfile {
                 writable_root: workspace_root,
                 additional_writable_roots,
                 additional_readable_roots,
+                read_only_mounts: Vec::new(),
                 readable_paths,
             },
             // Every profile denies the network. There is no profile that
@@ -130,6 +154,7 @@ impl SandboxProfile {
             network: NetworkPolicy::Deny,
             memory_max_bytes: self.memory_max_bytes(),
             max_processes: self.max_processes(),
+            disk_max_bytes: self.disk_max_bytes(),
         }
     }
 }
@@ -144,7 +169,7 @@ impl std::fmt::Display for UnknownProfile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{:?} is not a known sandbox profile (known: READ_ONLY_ANALYSIS, TEST)",
+            "{:?} is not a known sandbox profile (known: READ_ONLY_ANALYSIS, TEST, SCRIPT)",
             self.0
         )
     }
@@ -157,6 +182,7 @@ impl FromStr for SandboxProfile {
         match value {
             "READ_ONLY_ANALYSIS" => Ok(SandboxProfile::ReadOnlyAnalysis),
             "TEST" => Ok(SandboxProfile::Test),
+            "SCRIPT" => Ok(SandboxProfile::Script),
             other => Err(UnknownProfile(other.to_string())),
         }
     }
@@ -166,7 +192,12 @@ impl FromStr for SandboxProfile {
 mod tests {
     use super::*;
 
-    const ALL: &[SandboxProfile] = &[SandboxProfile::ReadOnlyAnalysis, SandboxProfile::Test];
+    const ALL: &[SandboxProfile] = &[
+        SandboxProfile::ReadOnlyAnalysis,
+        SandboxProfile::Test,
+        SandboxProfile::Script,
+        SandboxProfile::LanguageServer,
+    ];
 
     #[test]
     fn every_profile_denies_the_network() {
@@ -235,7 +266,11 @@ mod tests {
 
     #[test]
     fn names_round_trip_and_an_unknown_name_is_refused() {
-        for profile in ALL {
+        assert!(
+            SandboxProfile::from_str("LANGUAGE_SERVER").is_err(),
+            "a caller must not be able to ask for it"
+        );
+        for profile in &ALL[..2] {
             assert_eq!(
                 SandboxProfile::from_str(profile.as_str()).unwrap(),
                 *profile

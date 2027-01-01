@@ -95,7 +95,7 @@ it is made, no `cpuTimeMs` field exists to mislead anyone.
 | Boundary | Mechanism | Enforced by |
 |---|---|---|
 | Filesystem | Landlock LSM (ABI 1–4) | Kernel; inherited across `exec`; irreversible |
-| Network | Network namespace with no interfaces | Kernel; no route exists for any protocol |
+| Network | Network namespace with only its own loopback | Kernel; no route exists for any protocol |
 | Memory | cgroup v2 `memory.max` + `memory.oom.group` | Kernel OOM killer |
 | Processes | cgroup v2 `pids.max` | Kernel; `fork` refused before a task is created |
 
@@ -104,6 +104,16 @@ between `fork` and `exec`. The program that finally runs has never, for one
 instruction, existed unconfined.
 
 ---
+
+### 3.1 PID namespace
+
+Without it a sandboxed program could send signals to any process of the same
+user, including the desktop session. A test proved it by killing a host process.
+Every sandbox with network isolation now also gets its own PID namespace: the
+program can only signal processes inside it, and when its first process ends the
+kernel kills everything left. Two small helper processes per sandbox count
+towards its `pids.max`. Pids a sandboxed program reports are namespace-local.
+Test: `a_sandboxed_process_cannot_signal_a_process_outside_its_sandbox`.
 
 ## 4. Why Landlock and not bubblewrap
 
@@ -191,8 +201,8 @@ mutually invisible — not a path check, but the absence of any rule permitting 
    │   /workspaces/a          │          │   /workspaces/b          │
    │                          │          │                          │
    │   rw: /workspaces/a ✓    │          │   rw: /workspaces/b ✓    │
-   │   HOME → a/.sandbox-home │          │   HOME → b/.sandbox-home │
-   │   TMP  → a/.sandbox-tmp  │          │   TMP  → b/.sandbox-tmp  │
+   │   HOME → /tmp/cos-… (own) │          │   HOME → /tmp/cos-… (own) │
+   │   TMP  → the same        │          │   TMP  → the same        │
    └────┬────────────────┬────┘          └────┬────────────────┬────┘
         │                │                    │                │
         │   ✗ DENIED     │                    │   ✗ DENIED     │
@@ -202,7 +212,7 @@ mutually invisible — not a path check, but the absence of any rule permitting 
  ┌──────────────┐         ┌──────────────────┐        ┌────────────────┐
  │ Main repo    │         │  Host secrets    │        │   Network      │
  │ checkout     │         │  ~/.ssh  ~/.aws  │        │                │
- │              │         │  ~/.npmrc        │        │  no interface  │
+ │              │         │  ~/.npmrc        │        │  own loopback  │
  │  ✗ WRITE     │         │  /etc/shadow     │        │  no route      │
  │    DENIED    │         │  execution DB    │        │  ✗ DENIED      │
  │              │         │  ✗ READ DENIED   │        │                │
@@ -237,8 +247,8 @@ Every "mitigated" row names the test that proves it. Tests are in
 | **Rust worker crash mid-effect** | **Mitigated** (unchanged semantics) | `EXECUTION_OUTCOME_UNKNOWN` is untouched by sandboxing; `process.exec` remains `NON_IDEMPOTENT`, so an orphaned `STARTED` record is never replayed |
 | **Sandbox unavailable → silent unsandboxed run** | **Mitigated** | `when_the_sandbox_cannot_be_established_the_process_never_runs`, `process_exec_refuses_with_sandbox_unavailable_and_never_runs_the_program` — marker file proves non-execution via side channel |
 | **CPU spin / CPU exhaustion** | **Partially mitigated** | The wall-clock timeout terminates the whole process tree (Slice 13, still proven under sandbox). There is **no CPU quota**: a spinning process consumes a core until its deadline. `cpu.max` needs root delegation — see §10 |
-| **Disk exhaustion inside the workspace** | **Not mitigated** | No quota or `io.max` limit. A sandboxed process may fill the filesystem its workspace lives on |
-| **Local information disclosure via `/proc`** | **Partially mitigated** | `/proc` is granted read-only because the loader and every runtime require `/proc/self`, and Landlock cannot scope a rule to `/proc/self` alone. Other same-uid processes' `/proc/<pid>` entries therefore remain readable. A PID namespace would close this — see §9 |
+| **Disk exhaustion inside the workspace** | **Mitigated, not absolutely** | `RLIMIT_FSIZE` bounds each file (kernel). The sum of an execution's writes is measured every 100 ms and ends it with `DISK_LIMIT_EXCEEDED` (`sandbox/disk.rs`); what is written between two looks is not prevented. Deleted files count while a process of the sandbox has them open; one that is only mapped is caught by the floor alone. Below 1 GiB of free space nothing starts or goes on. No `io.max`: a program can still slow the disk down |
+| **Local information disclosure via `/proc`** | **Partially mitigated** | `/proc` is granted read-only because the loader and every runtime require `/proc/self`, and Landlock cannot scope a rule to `/proc/self` alone. Other same-uid processes' `/proc/<pid>` entries therefore remain readable. The sandbox's PID namespace stops it signalling them, not seeing them — see §9 |
 | **Side channels (timing, cache, speculative)** | **Not mitigated** | Out of scope. Nothing here defends against a co-resident attacker measuring shared hardware |
 | **Kernel vulnerability (LSM/namespace/cgroup escape)** | **Not mitigated** | A kernel bug in Landlock, user namespaces or cgroups defeats this design. Unprivileged user namespaces have themselves historically been an escalation surface; the identity mapping (§8) limits but does not eliminate that |
 
@@ -265,6 +275,13 @@ control plane names a **profile**; the profile decides the limits.
 |---|---|---|---|
 | `READ_ONLY_ANALYSIS` *(default)* | 512 MiB | 64 | Deny |
 | `TEST` | 2 GiB | 512 | Deny |
+| `SCRIPT` | 512 MiB | 64 | Deny |
+| `LANGUAGE_SERVER` *(worker only)* | 1.5 GiB | 64 | Deny |
+
+`SCRIPT` runs what an agent wrote: the worktree is readable, and only a private
+folder that is deleted afterwards is writable. `LANGUAGE_SERVER` is the worker's
+own TypeScript compiler. It reads one worktree and, where they are installed, the
+dependencies of that worktree's repository. No request can name it.
 
 An unknown profile name is a typed refusal, never a fallback to a default — a
 typo must not be able to change a security posture. An absent name takes the
@@ -289,20 +306,24 @@ would have to fake, the field does not exist. This follows the discipline alread
 set in Slices 9 and 13, where `resourceLimits` and `peakMemoryBytes` were kept
 out of the contract for the same reason.
 
-### 8.5 Sandbox-local `HOME` and `TMPDIR`
+### 8.5 `HOME` and `TMPDIR` of its own
 
-`process.exec` sandboxes get `HOME` and `TMPDIR` **inside the workspace**
-(`.companyos-sandbox-home/`, `.companyos-sandbox-tmp/`). A tool that writes
-`~/.npm` writes into the workspace; a tool that reads `~/.ssh/id_rsa` finds
-nothing. A shared `/tmp` would be a cross-workspace channel; a workspace-local
-one removes it.
+Each `process.exec` gets a new private folder (`cos-…` in the worker's temporary
+folder, mode 0700) as `HOME` and `TMPDIR`, deleted when it ends. No other sandbox
+may read it. It is not in the worktree, because caches that tools leave there
+became part of an agent's patch.
 
-**Git is the deliberate exception** and creates neither. A git root is a real
-repository or worktree whose contents are the thing being measured — creating
-`.companyos-sandbox-home/` inside it would appear as untracked in `git status`,
-be swept into generated patches, and change the main-checkout hash that Slice
-14's protection proof compares. Git already runs with a complete,
-explicitly-constructed environment in which `HOME` is absent.
+Git gets neither. It runs with a complete environment in which `HOME` is absent.
+
+### 8.5a Loopback, `localhost` and lent dependencies
+
+Test suites start a server and talk to it. The sandbox's own `lo` is up for that;
+it is not the host's, and there is still no route to anywhere else. `/etc/hosts`
+shows one line, `127.0.0.1 localhost`; the host's file stays hidden.
+
+A worktree holds tracked files only. If its registered repository has an installed
+`node_modules`, the sandbox shows it in the worktree, read-only, in a mount
+namespace of its own. Only a top-level `node_modules` is lent.
 
 ### 8.6 Git worktrees need more than one root
 
@@ -340,12 +361,9 @@ nothing an attacker wants. The spec is explicit that a fragile blanket policy is
 worse than none. The mechanisms above deny the *resources* a syscall would reach
 for, which is the property that actually matters. Deferred with reasons.
 
-**PID namespace.** Would hide other processes from `/proc` and improve tree
-containment. It works unprivileged here, but `killpg`/`cgroup.kill` already
-provide race-free termination, and adding a PID namespace changes pid visibility
-in ways the supervisor's existing reaping logic would need re-verification for.
-The gain is `/proc` hardening; the cost is re-proving Slice 13. Deferred as a
-known, scoped improvement rather than adopted by default.
+**Hiding other processes in `/proc`.** Each sandbox now has its own PID
+namespace (§3.1), but `/proc` is still the host's, so other processes' entries
+stay visible. A private `/proc` needs a mount namespace.
 
 ---
 
@@ -446,57 +464,74 @@ reach if one of those defences were ever bypassed.
 
 ---
 
-## 13b. Known defect — transient slice reconciliation can disarm a live sandbox
+## 13b. Where sandbox cgroups live, and the unit that must be installed
 
-**Status: open. Real loss of enforcement. Mitigated, not closed.**
+**Status: fixed. The unit must be installed once on each host.** Verified on the
+reference host: a child's `memory.max` and `pids.max` kept their values across
+three `systemctl --user daemon-reload` calls.
 
-A sandbox leaf's `memory.max` and `pids.max` exist only while the parent slice
-lists the corresponding controller in its `cgroup.subtree_control`. Measured on
-this host: toggling a controller off and on again **destroys those interface
-files in every existing child** and resets the limit to `max` (unlimited).
+### The defect
 
-The sandbox's parent, `companyos-sandbox.slice`, is created by
-`systemd-run --scope` and has **no unit file**. systemd therefore reconstructs
-its desired state and re-applies it at moments outside this runtime's control,
-and garbage-collects it outright whenever it is empty. A watcher polling
-`cgroup.subtree_control` every 5 ms during a real test run caught it reading
-empty mid-run.
+A sandbox's `memory.max` and `pids.max` exist only while its parent lists the
+controllers in `cgroup.subtree_control`. Turning a controller off and on
+destroys those files in every child and resets the limit to unlimited. The old
+parent, a slice created on the fly by `systemd-run`, had no unit file, so
+systemd rewrote that setting whenever it reconciled. A sandbox could lose its
+limits while running.
 
-**Observed impact.** Under concentrated sandbox load (`cargo test sandbox::`),
-roughly 1 run in 3 showed a sandbox whose leaf had no `pids.*` files at all, and
-in some of those the adversarial fixture's fork loop reached its full 200
-children against a configured limit of 12. This originally presented as an
-intermittent `pids.events == 0`, which is why it was first — incorrectly —
-recorded as a counter-reading flake.
+There was a second problem. When `systemd-run` could not reach the user bus,
+which is always the case for a worker started with only `PATH` set, the worker
+silently used the login session's `app.slice` instead. On 2026-12-31 the memory
+and fork-bomb tests ran there and the desktop session ended. The journal shows
+the sandbox's OOM kill, then `user@1000.service` being killed two seconds later.
+What sent that last signal has not been proven.
 
-**Mitigations in place** (each verified, each a real reduction in exposure):
+### The fix
 
-- the `systemd-run` probe runs once per process and is cached, rather than on
-  every `find_delegated_parent` call;
-- the probe declares `MemoryAccounting=yes` / `TasksAccounting=yes`, putting the
-  controllers into systemd's own desired state for the slice;
-- `probe_support` is cached, so its create/remove no longer repeatedly empties
-  the slice;
-- reclamation no longer treats an empty cgroup as abandoned — it checks whether
-  the owning worker pid is still alive — which stopped it deleting live
-  sandboxes in the window between creation and spawn;
-- `SandboxCgroup::create` verifies every limit by reading it back, and
-  `PreparedSandbox::assert_limits_still_in_force` re-verifies immediately before
-  spawn, so a sandbox whose limits have been destroyed **refuses to start a
-  child** rather than running one unconfined.
+- The worker never calls `systemd-run`. In a login session it uses exactly one
+  parent, `companyos-sandbox.service`, and **refuses** when that is not running.
+- The unit is a *service* with `Delegate=memory pids`. Delegation tells systemd
+  to leave the subtree alone, and slices do not accept `Delegate=`, so the
+  `.slice` file recommended here earlier would not have been enough.
+- The unit caps all sandboxes together (`MemoryMax=60%`, no swap, 2048 tasks),
+  so parallel jobs cannot starve the desktop.
+- Outside `user.slice` (containers, system services) the worker still uses its
+  own delegated cgroup.
 
-**Residual exposure.** A reconciliation can still land between the pre-spawn
-check and the child's exit. The failure mode in that window is a process running
-without its resource ceilings; filesystem and network isolation are unaffected,
-because Landlock and the network namespace are properties of the process itself
-and cannot be revoked from outside it.
+### Install (per user, no root)
 
-**The correct fix**, not applied here because it writes to the user's systemd
-configuration and was outside the sanctioned scope of this change: install a
-persistent `~/.config/systemd/user/companyos-sandbox.slice` unit with
-`MemoryAccounting=yes` and `TasksAccounting=yes`. A unit file gives systemd a
-durable desired state, so the slice is never collected and its controllers are
-never reset. This is the recommended next action.
+```bash
+install -Dm644 runtime-rs/systemd/companyos-sandbox.service \
+  ~/.config/systemd/user/companyos-sandbox.service
+systemctl --user daemon-reload
+systemctl --user enable --now companyos-sandbox.service
+```
+
+Then restart the worker. Its startup log should report `memory=yes
+processes=yes`. Until then `process.exec` and every `git.*` capability refuse
+with `SANDBOX_UNAVAILABLE`. `code.query`, `hash.files` and `repository.scan`
+start no process and are unaffected.
+
+To check that limits survive a reload, read `memory.max` in a child of
+`/sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service/companyos.slice/companyos-sandbox.slice/companyos-sandbox.service/`
+before and after `systemctl --user daemon-reload`.
+
+To remove it: `systemctl --user disable --now companyos-sandbox.service`, then
+delete the file.
+
+### Host stress tests
+
+The tests that really exhaust memory or processes are off by default. Run them
+only on a disposable VM. All of them passed in one on 2027-01-01 (Linux 6.8,
+cgroup v2), for the `TEST` and `SCRIPT` profiles, and out-of-memory kills stayed
+inside the sandbox cgroups. Start them from a user service (`systemd-run --user
+--slice=app.slice …`): in an SSH or console login the runtime refuses to move
+processes, and these tests then fail instead of skipping themselves:
+
+```bash
+cargo test --manifest-path runtime-rs/Cargo.toml -- --ignored
+COMPANYOS_HOST_STRESS_TESTS=1 npm test
+```
 
 ## 14. The honest summary
 
@@ -522,12 +557,14 @@ namespaces, cgroup v2 with `memory` and `pids` delegated.
 missing, or any sandbox setup step fails, the process never starts and the caller
 receives a typed, non-retryable `SANDBOX_UNAVAILABLE`.
 
-**What remains a known limitation.** No CPU quota (wall-clock timeout only). No
-disk quota. `/proc` visibility of same-uid processes. No syscall filtering. No
-defence against kernel vulnerabilities or hardware side channels. And — see
-§13b — resource ceilings can still be destroyed mid-run by systemd reconciling
-the transient sandbox slice; that defect is mitigated and fails closed at spawn,
-but is not fully closed without a persistent slice unit file.
+**What remains a known limitation.** No CPU quota (wall-clock timeout only). Disk
+use is a limit on what one execution writes (256 MiB, or 4 GiB for test runs). The kernel
+enforces it for a single file; for the sum of many files the worker looks ten times a
+second and ends the program, so a fast writer can pass it for a moment. Nothing starts
+or goes on while less than 1 GiB is free. `/proc` visibility of same-uid processes. No syscall filtering. No
+defence against kernel vulnerabilities or hardware side channels. On a login
+session, limits depend on the unit in §13b being installed; without it, programs
+are refused rather than run without limits.
 
 This is a real sandbox against hostile *code*. It is not a defence against a
 hostile *kernel exploit*, and this document does not claim otherwise.

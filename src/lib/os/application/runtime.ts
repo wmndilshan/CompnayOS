@@ -141,7 +141,8 @@ export class AgentRuntime {
     let run = await this.store.loadAgentRun(runId);
     if (!run) throw new Error(`AgentRun ${runId} not found`);
     if (run.state === "QUEUED") run = await this.advanceAgentRun(run, { to: "PREPARING", reason: "Preparing", actor });
-    run = await this.advanceAgentRun(run, { to: "RESOLVING_CONTEXT", reason: "Resolving context", actor });
+    // Already there when the process stopped in the middle of this.
+    if (run.state !== "RESOLVING_CONTEXT") run = await this.advanceAgentRun(run, { to: "RESOLVING_CONTEXT", reason: "Resolving context", actor });
 
     if (!this.skills || !context) {
       return this.advanceAgentRun(run, { to: "PLANNING", reason: "Context resolved", actor });

@@ -11,7 +11,9 @@ import { fileURLToPath } from "node:url";
 import * as grpc from "@grpc/grpc-js";
 import * as protoLoader from "@grpc/proto-loader";
 import { after, before, describe, it } from "node:test";
+import { workerClientOptions } from "./worker-token.ts";
 import { GrpcRustExecutionAdapter } from "./grpc-execution-adapter.ts";
+import { waitForPids } from "./process-test-support.ts";
 import { EXECUTION_PROTOCOL_VERSION } from "../ports/execution-runtime.ts";
 import type { ProcessExecOutput } from "../ports/execution-runtime.ts";
 import type { DispositionedResult } from "./execution-record.ts";
@@ -82,13 +84,14 @@ function rawClient(address: string): RawClient {
   const pkg = grpc.loadPackageDefinition(definition) as unknown as {
     companyos: {
       execution: {
-        v1: { ExecutionRuntime: new (a: string, c: grpc.ChannelCredentials) => RawClient };
+        v1: { ExecutionRuntime: new (a: string, c: grpc.ChannelCredentials, o?: Partial<grpc.ClientOptions>) => RawClient };
       };
     };
   };
   return new pkg.companyos.execution.v1.ExecutionRuntime(
     address,
     grpc.credentials.createInsecure(),
+    workerClientOptions(address),
   );
 }
 
@@ -543,8 +546,8 @@ describe("environment isolation (§64/§65)", () => {
         .map((line) => line.split("=")[0])
         .sort();
       assert.deepEqual(names, ["HOME", "LANG", "PATH", "TMPDIR"], env);
-      // HOME points inside the workspace, not at the worker's real home.
-      assert.ok(env.includes(`HOME=${root}`));
+      // HOME is a folder of this execution alone: not the worker's real home, and not the work.
+      assert.match(env, /^HOME=\/tmp\/cos-/m);
     } finally {
       client.close();
     }
@@ -712,31 +715,22 @@ describe("termination semantics", () => {
     try {
       // A real, long-lived node process that also spawns a real CHILD of its
       // own — so what is cancelled is a genuine process tree, not a lone
-      // process. Both write their pids into the workspace before sleeping.
+      // process. Both carry the marker, which is how they are found here.
+      const marker = `px-cancel-${process.pid}-${Date.now()}`;
       const source = [
-        "const fs = require('fs');",
         "const cp = require('child_process');",
-        "const child = cp.spawn(process.execPath, ['-e', 'setTimeout(()=>{}, 120000)'], { stdio: 'ignore' });",
-        "fs.writeFileSync('tree-pids.txt', process.pid + '\\n' + child.pid + '\\n');",
+        "cp.spawn(process.execPath, ['-e', 'setTimeout(()=>{}, 120000)', process.argv[1]], { stdio: 'ignore' });",
         "setTimeout(() => {}, 120000);",
       ].join("");
       const pending = rawExecute(client, {
         executionId: "px-cancel",
         kind: "process.exec",
-        payload: { program: "node", args: ["-e", source] },
+        payload: { program: "node", args: ["-e", source, marker] },
         timeoutMs: 120_000,
       });
 
       // Wait until the tree genuinely exists before cancelling.
-      const deadline = Date.now() + 15_000;
-      let pids: number[] = [];
-      for (;;) {
-        const raw = await readFile(join(root, "tree-pids.txt"), "utf8").catch(() => "");
-        pids = raw.split("\n").filter(Boolean).map(Number);
-        if (pids.length === 2) break;
-        if (Date.now() > deadline) throw new Error("the process tree never started");
-        await new Promise((r) => setTimeout(r, 50));
-      }
+      const pids = await waitForPids(marker, 2);
 
       assert.equal(
         await rawCancel(client, "px-cancel"),
@@ -764,24 +758,25 @@ describe("termination semantics", () => {
       // A REAL node process that genuinely installs a SIGTERM handler which
       // does nothing. Only an actual SIGKILL ends it, so if the supervisor's
       // escalation were missing, this test would hang until its own deadline.
+      const marker = `px-stubborn-${process.pid}-${Date.now()}`;
       const source = [
-        "const fs = require('fs');",
         "process.on('SIGTERM', () => {});",
-        "fs.writeFileSync('stubborn-pid.txt', String(process.pid));",
         "setInterval(() => {}, 1000);",
       ].join("");
       const startedAt = Date.now();
-      const response = await rawExecute(client, {
+      const pending = rawExecute(client, {
         executionId: "px-stubborn",
         kind: "process.exec",
-        payload: { program: "node", args: ["-e", source], timeoutMs: 2_000 },
+        payload: { program: "node", args: ["-e", source, marker], timeoutMs: 2_000 },
         timeoutMs: 60_000,
       });
+      const seen = waitForPids(marker, 1, 1_900).catch(() => []);
+      const [response, [pid]] = await Promise.all([pending, seen]);
+      assert.ok(pid !== undefined, "the process must really have been seen running");
       assert.equal(response.status, "EXECUTION_STATUS_TIMED_OUT");
       const elapsed = Date.now() - startedAt;
       assert.ok(elapsed < 30_000, `escalation must not wait out the process: took ${elapsed}ms`);
 
-      const pid = Number((await readFile(join(root, "stubborn-pid.txt"), "utf8")).trim());
       assert.ok(
         await waitUntilDead(pid, 15_000),
         `pid ${pid} ignored SIGTERM and survived — the escalation must actually reach SIGKILL`,
@@ -795,24 +790,25 @@ describe("termination semantics", () => {
     if (!requireBinary(t)) return;
     const client = rawClient(`127.0.0.1:${port}`);
     try {
+      const marker = `px-timeout-${process.pid}-${Date.now()}`;
       const source = [
-        "const fs = require('fs');",
-        "fs.writeFileSync('timeout-pid.txt', String(process.pid));",
         "setTimeout(() => {}, 120000);",
       ].join("");
       const startedAt = Date.now();
-      const response = await rawExecute(client, {
+      const pending = rawExecute(client, {
         executionId: "px-timeout",
         kind: "process.exec",
-        payload: { program: "node", args: ["-e", source], timeoutMs: 2_000 },
+        payload: { program: "node", args: ["-e", source, marker], timeoutMs: 2_000 },
         timeoutMs: 60_000,
       });
+      const seen = waitForPids(marker, 1, 1_900).catch(() => []);
+      const [response, [pid]] = await Promise.all([pending, seen]);
+      assert.ok(pid !== undefined, "the process must really have been seen running");
       assert.equal(response.status, "EXECUTION_STATUS_TIMED_OUT");
       assert.ok(
         Date.now() - startedAt < 30_000,
         "the spec's 2s timeout must win over the 120s sleep",
       );
-      const pid = Number((await readFile(join(root, "timeout-pid.txt"), "utf8")).trim());
       assert.ok(await waitUntilDead(pid, 15_000), `pid ${pid} survived the timeout`);
     } finally {
       client.close();

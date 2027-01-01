@@ -1,14 +1,16 @@
 import { redactForLog } from "../infrastructure/credentials.ts";
-import { newId, isoNow } from "../domain/ids.ts";
+import { canonicalJson } from "../infrastructure/execution-record.ts";
+import { newId } from "../domain/ids.ts";
+import type { Json } from "../domain/types.ts";
 import type { CheckpointProcessor } from "./checkpoints.ts";
 import { evaluateToolRequest } from "./permission-gateway.ts";
 import { setAgentRunStep } from "../domain/state-machine.ts";
 import { advanceAgentRunWith } from "../domain/agent-run-transition.ts";
 import { computeActionFingerprint, type ApprovalRuntime } from "./approval-runtime.ts";
-import { createToolExecution, denyToolExecution, failToolExecution, transitionToolExecution } from "../domain/tool-state-machine.ts";
+import { createToolExecution, denyToolExecution, failToolExecution, transitionToolExecution, isToolExecutionTerminal } from "../domain/tool-state-machine.ts";
 import type { SkillRuntime } from "./skill-runtime.ts";
 import type { HealthRuntime } from "./health-runtime.ts";
-import type { AgentRun, ApprovalRequest, SkillResolutionContext, ToolExecution, ToolExecutionStorePort, ToolRegistryPort } from "../domain/runtime-types.ts";
+import type { AgentRun, ApprovalRequest, SkillResolutionContext, ToolEvent, ToolExecution, ToolExecutionStorePort, ToolRegistryPort } from "../domain/runtime-types.ts";
 
 /** ToolExecutionRuntime: the permission-gated execution boundary every tool call
  *  goes through. Composes the AgentRun reload (concurrency safety), the
@@ -25,6 +27,9 @@ import type { AgentRun, ApprovalRequest, SkillResolutionContext, ToolExecution, 
 const NON_EXECUTABLE_RUN_STATES = new Set<AgentRun["state"]>(["COMPLETED", "FAILED", "CANCELLED", "BLOCKED", "PAUSED", "WAITING_FOR_APPROVAL"]);
 
 export interface ToolRequestInput {
+  /** The id of the ToolExecution. A caller that may be interrupted chooses it,
+   *  so that it can find the call again. */
+  id?: string;
   runId: string;
   toolId: string;
   path?: string | null;
@@ -33,6 +38,10 @@ export interface ToolRequestInput {
    *  tool's existing Zod schema here where one exists. Tools without a schema yet
    *  skip this step (Phase D §6: add incrementally, not all at once). */
   validate?: (raw: Record<string, unknown>) => { ok: true; value: Record<string, unknown> } | { ok: false; message: string };
+  /** Called while the tool runs. What it throws is ignored. */
+  onEvent?: (event: ToolEvent) => void;
+  /** Told the id when the tool starts, which is what `cancelTool` needs. */
+  onStart?: (toolExecutionId: string) => void;
 }
 
 export type ToolRequestOutcome =
@@ -92,7 +101,7 @@ export class ToolExecutionRuntime {
     // Reload AgentRun fresh — never trust a caller's stale in-memory copy (Phase D §14/§31).
     let run = await this.store.loadAgentRun(input.runId);
     let exec = createToolExecution({
-      id: newId("texec"),
+      id: input.id ?? newId("texec"),
       runId: input.runId,
       agentId: run?.agentId ?? "unknown",
       toolId: input.toolId,
@@ -136,13 +145,15 @@ export class ToolExecutionRuntime {
       return this.deny(exec, decision.code, decision.reason, actor);
     }
     if (decision.outcome === "require-approval") {
+      // Only the masked input is kept. A person would approve one thing and another would run.
+      if (canonicalJson(exec.input) !== canonicalJson(input.input as Json)) return this.fail(exec, "INVALID_TOOL_INPUT", "An input that holds a secret cannot wait for an approval.", actor);
       let approvalId: string | null = null;
       if (this.approvals) {
         const companyId = await this.store.loadAgentCompanyId(run.agentId);
         const fingerprint = computeActionFingerprint({
           toolId: exec.toolId,
           path: exec.path,
-          inputSummary: exec.input as Record<string, unknown>,
+          input: exec.input as Record<string, unknown>,
           agentRunId: run.id,
           skillContextFingerprint: run.skillContextFingerprint,
         });
@@ -281,9 +292,23 @@ export class ToolExecutionRuntime {
     if (!authorized) {
       return { outcome: null, authorized: false, request };
     }
+    return { outcome: await this.carryOut(request, exec0, actor), authorized: true, request };
+  }
 
-    if (request.status === "REJECTED") {
-      const outcome = await this.deny(exec0, "APPROVAL_REJECTED", input.decisionReason ?? "Approval was rejected.", actor);
+  /** Carries out a decision that was recorded but not acted on, because the
+   *  process stopped in between or because the request expired. */
+  async settleApproval(requestId: string, actor?: string): Promise<ToolRequestOutcome | null> {
+    const request = await this.approvals?.getRequest(requestId);
+    const exec = request?.toolExecutionId ? await this.store.loadToolExecution(request.toolExecutionId) : null;
+    if (!request || !exec || request.status === "PENDING") return null;
+    return this.carryOut(request, exec, actor);
+  }
+
+  private async carryOut(request: ApprovalRequest, exec0: ToolExecution, actor?: string): Promise<ToolRequestOutcome> {
+    if (request.status !== "APPROVED") {
+      const outcome = isToolExecutionTerminal(exec0.state)
+        ? outcomeOf(exec0)
+        : await this.deny(exec0, "APPROVAL_REJECTED", request.status === "EXPIRED" ? "Nobody decided in time." : (request.decisionReason ?? "Approval was rejected."), actor);
       // Rejection leaves the AgentRun's own path to the caller (Phase D Slice
       // 6 §18/§19: an agent may replan, ask again, or stop — this slice does
       // not auto-fail the run). If the run is still parked WAITING_FOR_APPROVAL
@@ -293,7 +318,7 @@ export class ToolExecutionRuntime {
       if (run && run.state === "WAITING_FOR_APPROVAL" && run.waitingApprovalId === request.id) {
         await advanceAgentRunWith(this.store, run, { to: "EXECUTING", reason: "Approval rejected; agent may replan", actor, step: "READING" });
       }
-      return { outcome, authorized: true, request };
+      return outcome;
     }
 
     // APPROVED — verify the action fingerprint still matches before proceeding
@@ -302,18 +327,53 @@ export class ToolExecutionRuntime {
     const currentFingerprint = computeActionFingerprint({
       toolId: exec0.toolId,
       path: exec0.path,
-      inputSummary: exec0.input as Record<string, unknown>,
+      input: exec0.input as Record<string, unknown>,
       agentRunId: exec0.runId,
       skillContextFingerprint: (await this.store.loadAgentRun(exec0.runId))?.skillContextFingerprint ?? null,
     });
     if (currentFingerprint !== request.actionFingerprint) {
       const outcome = await this.deny(exec0, "TOOL_NOT_ALLOWED", "Action fingerprint mismatch: input changed since approval was requested.", actor);
       await this.store.audit(actor ?? "system", "approval.revalidation.failed", "approval_request", request.id, "ACTION_FINGERPRINT_MISMATCH");
-      return { outcome, authorized: true, request };
+      return outcome;
     }
 
-    const outcome = await this.resumeAfterApprovalGranted(exec0, actor);
-    return { outcome, authorized: true, request };
+    if (exec0.state !== "WAITING_FOR_APPROVAL") return this.finishInterrupted(exec0.id, actor);
+    return this.resumeAfterApprovalGranted(exec0, actor);
+  }
+
+  /** Brings a call to its end after the process that made it has died. Only the
+   *  one that now drives the run may do this.
+   *
+   *  A call that had started goes to its adapter again under the same id. The
+   *  worker then returns the recorded result, or says that the outcome is
+   *  unknown; it does not run the effect twice. A call that had not started is
+   *  closed, and the agent decides whether it still wants it. */
+  async finishInterrupted(toolExecutionId: string, actor?: string): Promise<ToolRequestOutcome> {
+    const exec = await this.store.loadToolExecution(toolExecutionId);
+    if (!exec) throw new Error(`ToolExecution ${toolExecutionId} not found`);
+    if (isToolExecutionTerminal(exec.state) || exec.state === "WAITING_FOR_APPROVAL") return outcomeOf(exec);
+    if (exec.state === "RUNNING" || exec.state === "AUTHORIZED") {
+      await this.store.audit(actor ?? "system", "tool.execution.recovered", "tool_execution", exec.id, `Interrupted while ${exec.state}; reconciling under the same id.`);
+      return this.runAuthorized(exec, { runId: exec.runId, toolId: exec.toolId, path: exec.path, input: exec.input as Record<string, unknown> }, actor);
+    }
+    return this.fail(exec, "RUN_NOT_EXECUTABLE", "Interrupted before it started. Nothing was done.", actor);
+  }
+
+  /** Parallel calls each write the step they are at. That must never put back
+   *  a state another one has just left, such as undoing a pause. */
+  private saveStep(run: AgentRun): Promise<void> {
+    return this.store.saveAgentRunStep ? this.store.saveAgentRunStep(run) : this.store.saveAgentRun(run);
+  }
+
+  /** Stops a tool that is running now. False when it is not running or cannot
+   *  be stopped. The call that started it still returns, with a failure. */
+  async cancelTool(toolExecutionId: string, actor?: string): Promise<boolean> {
+    const exec = await this.store.loadToolExecution(toolExecutionId);
+    const adapter = exec?.state === "RUNNING" ? this.registry.getAdapter(exec.toolId) : null;
+    if (!exec || !adapter?.cancel) return false;
+    await this.store.audit(actor ?? "system", "tool.execution.cancel_requested", "tool_execution", exec.id, `Stopping ${exec.toolId}.`);
+    await adapter.cancel(exec.id);
+    return true;
   }
 
   private async runAuthorized(execIn: ToolExecution, input: ToolRequestInput, actor?: string): Promise<ToolRequestOutcome> {
@@ -353,27 +413,39 @@ export class ToolExecutionRuntime {
       }
     }
 
+    const identity = await this.store.loadAgentIdentity(run.agentId);
+    const authorizePath = (path: string) => {
+      if (!identity) return "Agent not found.";
+      const decision = evaluateToolRequest({ identity, toolId: execIn.toolId, path });
+      return decision.outcome === "deny" ? decision.reason : null;
+    };
+
     const priorStep = run.step;
     if (run.state === "EXECUTING") {
-      await this.store.saveAgentRun(setAgentRunStep(run, "RUNNING_TOOL", { currentAction: `Running ${execIn.toolId}` }));
+      await this.saveStep(setAgentRunStep(run, "RUNNING_TOOL", { currentAction: `Running ${execIn.toolId}` }));
     }
 
-    let exec = await this.advance(execIn, "RUNNING", actor);
+    // A call found RUNNING was interrupted; see finishInterrupted.
+    let exec = execIn.state === "RUNNING" ? execIn : await this.advance(execIn, "RUNNING", actor);
     await this.store.audit(actor ?? "system", "tool.execution.started", "tool_execution", exec.id, `Running ${exec.toolId}.`);
 
+    input.onStart?.(exec.id);
     const startedAt = new Date().toISOString();
     if (this.health) {
-      const fingerprint = computeActionFingerprint({ toolId: exec.toolId, path: exec.path, inputSummary: exec.input as Record<string, unknown>, agentRunId: run.id, skillContextFingerprint: run.skillContextFingerprint });
+      const fingerprint = computeActionFingerprint({ toolId: exec.toolId, path: exec.path, input: exec.input as Record<string, unknown>, agentRunId: run.id, skillContextFingerprint: run.skillContextFingerprint });
       await this.health.recordSignal(run, { runId: run.id, type: "TOOL_STARTED", at: startedAt, actionFingerprint: fingerprint });
     }
     let outcome: ToolRequestOutcome;
     try {
-      const result = await adapter.execute({ runId: exec.runId, agentId: exec.agentId, taskId: run.taskId, toolExecutionId: exec.id }, input.input as ToolExecution["input"]);
+      const result = await adapter.execute({ runId: exec.runId, agentId: exec.agentId, taskId: run.taskId, toolExecutionId: exec.id, onEvent: input.onEvent, authorizePath }, input.input as ToolExecution["input"]);
       const completedAt = new Date().toISOString();
       if (result.status === "failed") {
         outcome = await this.fail(exec, "TOOL_EXECUTION_FAILED", result.error?.message ?? "Tool reported failure.", actor, {
           status: "failed",
           error: result.error,
+          // A failed test run is only useful with what it printed.
+          ...(result.output === undefined ? {} : { output: redactForLog(result.output) }),
+          ...(result.artifacts?.length ? { artifacts: result.artifacts } : {}),
           startedAt,
           completedAt,
         });
@@ -410,7 +482,7 @@ export class ToolExecutionRuntime {
     // (Phase D Slice 3 §14/§19/§21: cooperative, never a mid-flight interrupt).
     const runAfter = await this.store.loadAgentRun(execIn.runId);
     if (runAfter && runAfter.state === "EXECUTING") {
-      await this.store.saveAgentRun(setAgentRunStep(runAfter, priorStep ?? "READING", { currentAction: "Idle after tool" }));
+      await this.saveStep(setAgentRunStep(runAfter, priorStep ?? "READING", { currentAction: "Idle after tool" }));
     }
     if (this.checkpoints) {
       await this.checkpoints.processCheckpoint(execIn.runId, "AFTER_TOOL");
@@ -443,6 +515,11 @@ export class ToolExecutionRuntime {
     await this.store.audit(actor ?? "system", "tool.execution.failed", "tool_execution", exec.id, message);
     return { outcome: "failed", execution: next };
   }
+}
+
+function outcomeOf(execution: ToolExecution): ToolRequestOutcome {
+  const outcome = { SUCCEEDED: "succeeded", DENIED: "denied", CANCELLED: "cancelled", WAITING_FOR_APPROVAL: "waiting-for-approval" } as const;
+  return { outcome: outcome[execution.state as keyof typeof outcome] ?? "failed", execution };
 }
 
 function sanitizeErrorMessage(message: string): string {

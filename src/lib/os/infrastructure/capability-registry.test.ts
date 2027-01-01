@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import * as grpc from "@grpc/grpc-js";
 import * as protoLoader from "@grpc/proto-loader";
 import { after, before, describe, it } from "node:test";
+import { workerClientOptions } from "./worker-token.ts";
 import { GrpcRustExecutionAdapter } from "./grpc-execution-adapter.ts";
 import { LocalTsExecutionAdapter } from "./local-execution-adapter.ts";
 import { WorkspaceRegistry } from "../application/execution-workspace.ts";
@@ -83,13 +84,14 @@ function rawClient(address: string): RawClient {
   const pkg = grpc.loadPackageDefinition(definition) as unknown as {
     companyos: {
       execution: {
-        v1: { ExecutionRuntime: new (a: string, c: grpc.ChannelCredentials) => RawClient };
+        v1: { ExecutionRuntime: new (a: string, c: grpc.ChannelCredentials, o?: Partial<grpc.ClientOptions>) => RawClient };
       };
     };
   };
   return new pkg.companyos.execution.v1.ExecutionRuntime(
     address,
     grpc.credentials.createInsecure(),
+    workerClientOptions(address),
   );
 }
 
@@ -330,13 +332,14 @@ describe("Slice 12 — capability registry over real gRPC", () => {
       "git.diff",
       "git.patch.validate",
       "git.worktree.reconcile",
+      "code.query",
     ];
     const effectful = health.capabilities.filter(
       (id) => !id.startsWith("test.") && !PURE_CAPABILITIES.includes(id),
     );
     assert.deepEqual(
       effectful.slice().sort(),
-      ["git.worktree.create", "git.worktree.remove", "process.exec"],
+      ["code.edit", "git.branch.create", "git.worktree.create", "git.worktree.remove", "process.exec"],
       "the production effectful surface must be exactly the reviewed list",
     );
   });

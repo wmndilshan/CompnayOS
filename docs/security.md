@@ -1,10 +1,44 @@
 # Security
 
-Authorization lives in the control plane, not in the UI.
+Authorization lives in the control plane, not in the UI. Five questions are kept
+apart, and each has its own place in the code:
 
-- Every tool call hits the permission gateway (`LOW | MEDIUM | HIGH | CRITICAL`).
-- HIGH/CRITICAL require a persisted approval. Agents cannot self-approve.
-- MCP and A2A adapters sit behind the same gateway.
-- Sandbox adapters must not inherit the host filesystem or the process environment.
+| Question | Answered by |
+|---|---|
+| Who is calling? | The session (`src/lib/auth`), a real sign-in. No identifier in a request ever says who the caller is. |
+| Which organization's data? | `transport/access.ts`: every server function names the record it touches, and the caller needs a membership in that record's organization. A foreign record answers 404, as a missing one does. |
+| May this person do that? | The membership role (`domain/membership.ts`). Owners are the Human Authority Root. |
+| May this agent do that to that agent? | The authority engine (`authority-gate.ts`): reporting line and level. |
+| May this tool run now? | The permission gateway, policies and approvals, for every call. |
+
+- Agents have no sessions and cannot call server functions. They act only through tool calls, with the identity of their run.
+- HIGH and CRITICAL tools need an approval by a person who may give it. An approval belongs to one exact input and expires. Agents cannot approve.
+- The control plane and the worker share a token. A worker that other machines can reach refuses to start without `EXECUTION_RUNTIME_TOKEN`; one on this machine keeps a private token file.
+- The first owner needs `COMPANYOS_SETUP_CODE`, so an open sign-up page does not hand out a new installation.
+- Provider keys are read when a model is called. They reach neither prompts nor sandboxes; known secret formats and this server's own secrets are removed from tool results.
+- File content, tool output and messages from other agents reach a model marked as data. That lowers the risk of a model following them; what stops the harm is that every effect still passes the checks above.
 - Audit events record actions, never secret values.
-- Model prompts receive compiled skill context, never credentials.
+
+`scripts/verify-trust-boundary.ts` attacks a running server over HTTP: no session, foreign organization, too small a role, a named foreign actor, a second decision on an approval, a call to the worker without its token.
+
+## The credential key
+
+Stored credentials are sealed (AES-256-GCM) with a key that is not in the database, and each seal names its row, so a secret moved to another company's row does not open.
+
+| Where the key comes from | When |
+|---|---|
+| `COMPANYOS_CREDENTIAL_KEY` | any installation; 64 hexadecimal characters (`openssl rand -hex 32`) |
+| `COMPANYOS_CREDENTIAL_KEY_FILE` | any installation; one key a line, the current one first, readable by its owner only |
+| `~/.config/companyos/credential.key`, made on first use | only with the embedded database |
+
+With `DATABASE_URL` and no key, credentials do not work: nothing is stored or opened with a weaker default.
+
+- **Back up the key apart from the database.** Without it the stored credentials are lost; with both in one place it protects nothing.
+- **Rotate:** set the new key and put the old one in `COMPANYOS_CREDENTIAL_KEY_OLD` (or on the second line of the file), then restart. Everything is sealed again at the start; remove the old key after that.
+- **Installations from before this:** at the first start the credentials are sealed again and the key is deleted from the database. Older backups, and the database's own log until it is overwritten, still hold the old key. Replace the credentials that were stored then.
+
+## Known limits
+
+- The credential key guards against a leaked database or backup, not against someone who controls the server process or reads the key.
+- An authority policy can be replaced but not deleted.
+- Sessions survive a restart only with a fixed `BETTER_AUTH_SECRET`.

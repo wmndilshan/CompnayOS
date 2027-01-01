@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import type { Json } from "../domain/types.ts";
 import type { RiskLevel } from "../domain/types.ts";
+import { analyzeOutput, describeReport } from "./diagnostics.ts";
 import { WORKTREE_ROOT_WORKSPACE_ID } from "./coding-workspace.ts";
 import type { CodingWorkspace } from "./coding-workspace.ts";
 import type { ProcessExecPayload, ProcessExecOutput } from "../ports/execution-runtime.ts";
@@ -57,7 +58,7 @@ export function isDeveloperToolId(value: string): value is DeveloperToolId {
  *  the Rust source — so a profile added or removed on one side cannot silently
  *  drift from the other. A name here that Rust does not know is a typed
  *  refusal at the worker, never a fallback to a default. */
-export const SANDBOX_PROFILES = ["READ_ONLY_ANALYSIS", "TEST"] as const;
+export const SANDBOX_PROFILES = ["READ_ONLY_ANALYSIS", "TEST", "SCRIPT"] as const;
 export type SandboxProfileName = (typeof SANDBOX_PROFILES)[number];
 
 /* --- the repository tool configuration source (§9/§10/§51/§52) ----------- */
@@ -190,7 +191,7 @@ export interface DeveloperToolProcessSpec extends ProcessExecPayload {
  *  CLOSED may have none any more; a FAILED one is an infrastructure problem, not
  *  a place to run a build. Running in any of those is either impossible or
  *  racing a removal, so it is refused before anything is spawned. */
-const RUNNABLE_WORKSPACE_STATES: ReadonlySet<CodingWorkspace["state"]> = new Set([
+export const RUNNABLE_WORKSPACE_STATES: ReadonlySet<CodingWorkspace["state"]> = new Set([
   "READY",
   "ACTIVE",
   "REVIEWING",
@@ -294,7 +295,7 @@ function resolveWith(
         ok: false,
         refusal: {
           code: "UNKNOWN_SELECTOR",
-          message: `${input.selector} is not a configured ${definition.id} selector for this repository.`,
+          message: `${input.selector} is not a configured ${definition.id} selector for this repository. ${Object.keys(table).length ? `Configured: ${Object.keys(table).join(", ")}.` : "It has none: leave `selector` out."}`,
         },
       };
     }
@@ -424,6 +425,7 @@ export const DEVELOPER_TOOL_FAILURE_CODES = [
   "SANDBOX_DENIED",
   "MEMORY_LIMIT_EXCEEDED",
   "PROCESS_LIMIT_EXCEEDED",
+  "DISK_LIMIT_EXCEEDED",
   "TIMEOUT",
   "TOOL_NOT_CONFIGURED",
   "TOOL_DISABLED",
@@ -484,6 +486,7 @@ export function isRetryableByNewAttempt(code: DeveloperToolFailureCode): boolean
     // both are new logical attempts the agent is allowed to make.
     case "MEMORY_LIMIT_EXCEEDED":
     case "PROCESS_LIMIT_EXCEEDED":
+    case "DISK_LIMIT_EXCEEDED":
     case "TIMEOUT":
       return true;
   }
@@ -521,6 +524,9 @@ export interface DeveloperToolResult {
    *  was this" stays answerable after truncation. */
   stdoutBytes: number;
   stderrBytes: number;
+  /** Test counts and problems found in the output, one per line. The excerpts
+   *  and the stored evidence still hold the text itself. */
+  findings: string;
   /** Null on success. */
   failureCode: DeveloperToolFailureCode | null;
   /** Where the full bounded output is retained for review (§19/§49). */
@@ -590,6 +596,7 @@ export function buildDeveloperToolResult(input: {
     stderrTruncated: input.output.stderrTruncated,
     stdoutBytes: input.output.stdoutBytes,
     stderrBytes: input.output.stderrBytes,
+    findings: describeReport(analyzeOutput(input.output)),
     failureCode,
     artifacts: input.artifacts ?? [],
   };
