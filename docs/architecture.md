@@ -14,7 +14,7 @@ flowchart TB
   CP --> RT["Agent runtime"]
   WF --> RT
   RT --> Tools["Tool registry + permission gateway"]
-  Tools --> Exec["Execution adapters\n(virtual worktree, mock sandbox, MCP, A2A)"]
+  Tools --> Exec["Execution adapters\n(Rust worker, MCP, A2A)"]
   CP --> DB["PostgreSQL"]
   RT --> DB
 ```
@@ -28,10 +28,10 @@ The product architecture is independent of any one web framework. In this deploy
 | Web console | TanStack Start + React + AWS-inspired design system |
 | Control plane | Application services over `createServerFn` |
 | Workflow engine | In-process durable graph executor |
-| Agent runtime | Deterministic mock provider + LangGraph-shaped state machine |
-| Execution platform | Virtual git worktree + in-memory sandbox (Docker port exists) |
+| Agent runtime | Model-driven loop on the durable `AgentRun` state machine; see [agent-runtime.md](agent-runtime.md) |
+| Execution platform | Rust worker: git worktrees and OS sandbox |
 | Data | PostgreSQL (Neon in production, PGLite in preview) |
-| Auth | Internal actor + permission model. Identity provider is a port. |
+| Auth | Better Auth sessions; organization memberships and roles are our own tables. See [security.md](security.md) |
 | Realtime | TanStack Query polling for run state. SSE/WebSocket ports reserved. |
 | Vectors | `VectorStorePort` with lexical search in V1 (no `pgvector` in preview) |
 

@@ -1,5 +1,57 @@
 # Agent runtime
 
+## Autonomous runs
+
+A person gives an agent an objective (`postStartAgentRun`); from there a model
+works on it. The model proposes, the runtime decides.
+
+```text
+AgentDriver (agent-driver.ts)      every second: takes free runs under a lease, settles
+   │                               approvals, tasks, crashed drivers and old worktrees
+   ▼
+AgentLoop.drive (agent-loop.ts)    checkpoint → limits → model call → tool calls → again
+   │            │
+   │            └─ AgentModelPort ─ model-gateway.ts: routes, fallback, rate, cost
+   ▼
+ToolExecutionRuntime               permission, authority, approval, idempotency, audit
+   ▼
+Rust worker                        sandboxed, in the run's own git worktree
+```
+
+- **State.** The run is an ordinary `AgentRun`. `agent_sessions`, `agent_session_messages` and `model_calls` hold the rest. A step is stored before it is acted on, so another process can go on from any point. Reasoning text from a provider is never stored.
+- **Done** is not the model's word. On `finish`, the runtime runs the repository's lint, build and test commands itself, takes the patch, and sends the agent back if a check fails or changes files. After four refusals the run is blocked for a person.
+- **Never twice.** A tool call keeps its id across restarts. One whose outcome is unknown is not repeated; the model is told to look.
+- **Stops** (state `BLOCKED`, with the reason): a budget is used up (calls, tools, tokens, money, minutes, for the run and for the mission), the same result five times, eight failures in a row, three replies without an action, no model available, or the agent asks for help. A person can answer and resume, with more budget if needed.
+- **People** can pause, cancel, take over, send a message, decide approvals and look at every patch while it runs. Taking over parks the run; it goes on when it is given back.
+- **Alone or with a team.** An agent with reports decides after a short look: one connected change is done alone, large independent parts are given out. It is told what earlier work in the repository took. Whoever starts the work can fix this with `strategy` (`auto`, `solo`, `team`). No extra model call is made for the choice.
+- **Missions.** Each task is a run in its own worktree. Someone who was given a task can split it again, three levels deep at most, and never to someone who waits for it. A task of an agent who becomes unavailable goes to a colleague with the same role, together with the work so far.
+- **Reviews** are arranged by the runtime, not by the model. Every part of a mission is reviewed by someone who had no part in it, and enters the coordinator's worktree only with an approval of exactly those bytes. Work of a single agent needs the same when `patch-risk.ts` finds a reason in the patch itself: access control, stored data, delivery, dependencies, fewer tests, much code, or no checks. `COMPANYOS_REVIEW=always` asks for it every time. A changed patch needs a new review. A review that breaks off is given to someone else once; if nobody can do it, a person decides. A rejected part of a mission goes back to its author once by itself, with the findings; after that the coordinator decides.
+- **Knowledge.** An agent can propose a convention, a decision or a pitfall of the repository, with the evidence and the files it is about. A person confirms or retires it on the repositories page. Only confirmed entries are told to later runs, and an entry says so when one of its files has changed since. Nothing an agent proposes changes a policy, a skill or an authority rule.
+- **Load.** With less than 400 MiB of memory available, or a load above three per core, only one run goes on and the others wait.
+- **Outages.** While the execution worker does not answer, a run waits up to 90 seconds without calling a model, then goes on or is blocked for a person. On SIGTERM the app gives its runs back, so that the next process takes them at once.
+- **Delivery.** A person approves a patch, and then, as a separate step, can have it put on a local branch `companyos/<patch>`: one commit on the base that was checked, with the evidence in its message. No checkout and no existing branch is touched. The console says whether the repository has moved on and whether the change still fits, and has the text for a pull request.
+- **Models** are data (`model-catalogue.ts`, or `COMPANYOS_MODELS`): providers with an OpenAI-compatible API, prices, context sizes and routes by role and purpose.
+
+The driver needs a process that stays alive. On hosting that only runs while a
+request is open, start the app somewhere else and set `COMPANYOS_AGENT_DRIVER=off` there.
+
+| Check | What it shows |
+|---|---|
+| `scripts/verify-agent-lifecycle.ts` | What the runtime guarantees, with a scripted model: control, recovery, limits, missions, refused lies. Nothing about real models. |
+| `scripts/eval-agents.ts` | Real models on real tasks, judged by tests the agents never see. Costs a little money. |
+| `scripts/eval-context.ts` | Whether the context tool returns the code that a task needs. |
+| `scripts/eval-reviews.ts` | Whether reviewers find planted defects and let sound patches through. |
+
+**Backup.** Stop the app and the worker, then copy `COMPANYOS_DATA_DIR` (or dump
+the database behind `DATABASE_URL`) and the worker's `EXECUTION_RUNTIME_STORE`
+together. Keep the credential key somewhere else: with both, a copy of the backup
+opens every stored credential, and without the key they must be entered again.
+
+Not possible yet: pushing, opening and merging pull requests, installing
+dependencies, starting services such as a test database, and an interactive terminal.
+
+## History of the runtime
+
 This document describes the real runtime implementation under `src/lib/os/runtime/`,
 built incrementally as Phase D, Slices 1–8. It supersedes the previous version of
 this file, which described an aspirational LangGraph-shaped loop that was never the
@@ -971,7 +1023,8 @@ survivable.
 
 **What is still not enforced**, and is not claimed: no CPU quota (the wall-clock
 timeout is the only bound on runtime — `cpu.max` needs root-level cgroup
-delegation), no disk quota, no syscall filtering, and `/proc` entries of other
+delegation), no kernel-enforced quota for the sum of written files (a watcher ends
+the program instead), no syscall filtering, and `/proc` entries of other
 same-uid processes remain visible. See
 [`docs/sandbox-security.md`](./sandbox-security.md) for the full threat model
 with per-claim evidence.

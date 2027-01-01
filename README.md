@@ -41,17 +41,25 @@ Governance (permissions, authority, approvals, jobs) stays in TypeScript. The Ru
 ## Quick start
 
 ```bash
-cp .env.example .env   # add keys only if you need live providers
+cp .env.example .env   # see the comments in it
 npm install
 npm run dev            # control plane
 ```
 
-Optional execution worker:
+The first person to create an organization needs the setup code: `COMPANYOS_SETUP_CODE`, or the one the server prints when it is not set.
+
+Optional execution worker. On a desktop, first install its sandbox unit ([docs/sandbox-security.md §13b](docs/sandbox-security.md)); without it, tools that run programs are refused:
 
 ```bash
 npm run runtime:rust:build
+# Optional: type-aware references, renames and diagnostics for TypeScript/JavaScript
+export EXECUTION_RUNTIME_TYPESCRIPT="$PWD/node_modules/typescript/lib"
+# Optional: code search by meaning, on this machine (docs/rust-execution-runtime.md §5.8)
+export EXECUTION_RUNTIME_EMBEDDINGS=/path/to/potion-code-16M-v2
 npm run runtime:rust
 ```
+
+To let agents work: add a provider key, register a repository (console → Repositories) with its test, lint and build commands, and give an agent an objective on its page. The worker must know the repository by the same name (`EXECUTION_RUNTIME_WORKSPACES`), and needs a workspace `companyos-worktrees`.
 
 ## Scripts
 
@@ -59,7 +67,11 @@ npm run runtime:rust
 |---|---|
 | `npm run dev` | Dev server |
 | `npm run typecheck` | TypeScript check |
-| `npm test` | Control-plane unit tests |
+| `npm test` | All control-plane tests, including ones that start the Rust worker and run sandboxed processes (tests that exhaust memory or processes are off by default) |
+| `node --experimental-strip-types scripts/verify-trust-boundary.ts` | Attacks a server of its own over HTTP |
+| `node --experimental-strip-types scripts/verify-agent-lifecycle.ts` | Runs, recovery and missions with a scripted model |
+| `node --experimental-strip-types scripts/eval-agents.ts` | Real models on real tasks (costs a little money) |
+| `node --experimental-strip-types scripts/eval-reviews.ts` | Do reviewers find planted defects? (costs a little money) |
 | `npm run build` | Production build + migrate |
 | `npm run runtime:rust` | Start Rust execution worker |
 | `npm run runtime:rust:test` | Rust tests (includes isolation — use deliberately) |
@@ -70,7 +82,8 @@ npm run runtime:rust
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | System map and hexagonal rules |
 | [docs/dataflow.md](docs/dataflow.md) | Persistence vs streams |
-| [docs/agent-runtime.md](docs/agent-runtime.md) | Agent run lifecycle |
+| [docs/agent-runtime.md](docs/agent-runtime.md) | Autonomous runs, missions, run lifecycle |
+| [docs/evaluation.md](docs/evaluation.md) | Measured results, missed targets, known gaps |
 | [docs/runtime-dataflow.md](docs/runtime-dataflow.md) | Tool / permission / job flows |
 | [docs/workflow-engine.md](docs/workflow-engine.md) | Workflow execution |
 | [docs/rust-execution-runtime.md](docs/rust-execution-runtime.md) | TS ↔ Rust boundary |
