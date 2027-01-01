@@ -183,7 +183,7 @@ the 120 s limit of one call; finished batches are kept.
 ### Files that real changes touched
 
 A second set nobody tuned against: 92 real commits of four projects, with the commit's
-own message as the question and 8,000 tokens of context.
+own message as the question and 4,000 tokens of context.
 
 | Project | Commits | Changed files given or named | At least one of them |
 |---|---|---|---|
