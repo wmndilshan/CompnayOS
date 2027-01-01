@@ -122,6 +122,11 @@ fn candidate_read_paths(toolchain_paths: &[PathBuf]) -> Vec<ReadGrant> {
             access: GrantAccess::ReadExecute,
         },
         ReadGrant {
+            path: PathBuf::from("/etc/mime.types"),
+            reason: "the same everywhere; python (and so pip) stops when it may not read it",
+            access: GrantAccess::ReadExecute,
+        },
+        ReadGrant {
             path: PathBuf::from("/etc/localtime"),
             reason: "timezone, read by every runtime that formats a date",
             access: GrantAccess::ReadExecute,

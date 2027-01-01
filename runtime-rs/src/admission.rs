@@ -44,6 +44,9 @@ pub struct Demand {
     /// Stays after its work is done, such as a compiler: it counts for memory
     /// and never for the cores.
     pub background: bool,
+    /// Set aside instead of an estimate, or 0: what somebody will do in a terminal
+    /// is not known from the last one.
+    pub set_aside: u64,
 }
 
 /// Who asks. Order only, never permission.
@@ -140,14 +143,30 @@ impl State {
     /// need half of its limit, and two cores.
     fn estimate(&self, demand: &Demand, cores: f64) -> Estimate {
         let known = self.used.get(&demand.kind).filter(|u| !u.is_empty());
-        let (memory, wanted) = known.map_or((demand.memory_limit / 2, 2.0), |u| {
-            u.iter().fold((0, 0.0f64), |(m, c), (memory, cores)| {
-                (m.max(memory + memory / 5 + 32 * MIB), c.max(*cores))
-            })
-        });
+        // One that took all it could must not keep the next from being opened.
+        let known = known.filter(|_| demand.set_aside == 0);
+        let (memory, wanted) = known.map_or(
+            (
+                if demand.set_aside > 0 {
+                    demand.set_aside
+                } else {
+                    demand.memory_limit / 2
+                },
+                2.0,
+            ),
+            |u| {
+                u.iter().fold((0, 0.0f64), |(m, c), (memory, cores)| {
+                    (m.max(memory + memory / 5 + 32 * MIB), c.max(*cores))
+                })
+            },
+        );
         Estimate {
             memory: memory.min(demand.memory_limit),
-            cores: wanted.clamp(0.1, cores),
+            cores: if demand.background {
+                0.0
+            } else {
+                wanted.clamp(0.1, cores)
+            },
         }
     }
 
@@ -324,7 +343,7 @@ impl Admission {
                         Running {
                             estimate,
                             owner: claimant.owner,
-                            background: false,
+                            background: demand.background,
                             group: None,
                         },
                     );
@@ -476,6 +495,7 @@ mod tests {
             kind: kind.into(),
             memory_limit: 2 * GIB,
             background: false,
+            set_aside: 0,
         }
     }
 
@@ -561,6 +581,18 @@ mod tests {
         drop(first);
         let _second = enter(&gate, "tests", "a", 10).await.unwrap();
         assert_eq!(gate.snapshot().reserved_memory, 152 * MIB);
+    }
+
+    #[test]
+    fn one_bad_terminal_does_not_make_the_next_one_expensive() {
+        let mut state = State::default();
+        state.used.insert("shell".into(), vec![(2 * GIB, 4.0)]);
+        let shell = Demand {
+            set_aside: 256 * MIB,
+            background: true,
+            ..demand("shell")
+        };
+        assert_eq!(state.estimate(&shell, 4.0).memory, 256 * MIB);
     }
 
     #[tokio::test]

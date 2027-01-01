@@ -43,6 +43,7 @@ use std::str::FromStr;
 use crate::errors::ErrorCode;
 use crate::process::policy::{ProcessPolicy, ProcessSpec};
 use crate::process::supervisor::{ProcessSupervisor, Termination};
+use crate::process::terminal;
 use crate::sandbox::{LinuxSandboxBackend, SandboxBackend, SandboxProfile};
 
 /// A cgroup-safe leaf name for one SANDBOX.
@@ -84,10 +85,10 @@ pub(crate) fn sandbox_id(execution_id: &str) -> String {
 /// The HOME and TMPDIR of one execution, so that caches and temporary files
 /// never become part of the work. For a script, the only place it may write
 /// to. Deleted when the execution ends.
-struct OwnFolder(std::path::PathBuf);
+pub(super) struct OwnFolder(pub(super) std::path::PathBuf);
 
 impl OwnFolder {
-    fn create() -> std::io::Result<Self> {
+    pub(super) fn create() -> std::io::Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
         let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
         // Short, because the path of a Unix socket may have 107 characters.
@@ -101,7 +102,7 @@ impl OwnFolder {
 
     /// `/etc/hosts` with nothing in it but `localhost`. The host's own file
     /// stays unreadable: it can name machines nobody here needs to know of.
-    fn hosts(&self) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    pub(super) fn hosts(&self) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
         let target = std::path::PathBuf::from("/etc/hosts");
         target.exists().then(|| (self.0.join(".hosts"), target))
     }
@@ -142,6 +143,15 @@ impl Drop for OwnFolder {
     }
 }
 
+/// What is shown somewhere else than it is: source and target.
+pub(super) type Mounts = Vec<(std::path::PathBuf, std::path::PathBuf)>;
+
+pub(super) fn roots(workspaces: &crate::workspace::WorkspaceRegistry) -> Vec<std::path::PathBuf> {
+    let ids = workspaces.ids();
+    let roots = ids.iter().filter_map(|id| workspaces.root(id));
+    roots.map(std::path::Path::to_path_buf).collect()
+}
+
 /// The installed dependencies a worktree borrows from its repository, and where
 /// its programs look for them. Nothing when it has its own.
 fn lent_dependencies(
@@ -149,18 +159,74 @@ fn lent_dependencies(
     folder: &str,
     workspaces: &crate::workspace::WorkspaceRegistry,
 ) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-    let repositories: Vec<_> = workspaces
-        .ids()
-        .iter()
-        .filter_map(|id| workspaces.root(id).map(std::path::Path::to_path_buf))
-        .collect();
     let source =
-        crate::capabilities::code::compiler::dependencies_of(worktree, &repositories, folder)?;
+        crate::capabilities::code::compiler::dependencies_of(worktree, &roots(workspaces), folder)?;
     let target = worktree.join(folder);
     // Git does not see an empty folder, so this leaves no trace in a patch.
     let _ = std::fs::create_dir(&target);
     let own = std::fs::symlink_metadata(&target).ok()?;
     (own.is_dir() && std::fs::read_dir(&target).ok()?.next().is_none()).then_some((source, target))
+}
+
+/// Lets a terminal look at the history with git, and not change it: commits and
+/// branches are made where they can be reviewed.
+///
+/// Of the repository's git folder only what is needed for that, and its settings
+/// without anything but the format: an address in there can hold a password.
+fn readable_git(
+    worktree: &std::path::Path,
+    workspaces: &crate::workspace::WorkspaceRegistry,
+    own: &std::path::Path,
+) -> std::io::Result<Option<Mounts>> {
+    let found = crate::capabilities::code::compiler::worktree_of(worktree, &roots(workspaces));
+    let Some((repository, admin)) = found else {
+        return Ok(None);
+    };
+    let git = repository.join(".git");
+    let parts = ["HEAD", "objects", "refs", "packed-refs", "shallow", "info"];
+    let mut mounts: Mounts = (parts.iter().map(|part| git.join(part)))
+        .chain([admin.clone(), worktree.join(".git")])
+        .filter(|path| path.exists())
+        .map(|path| (path.clone(), path))
+        .collect();
+
+    let mut kept = String::new();
+    let mut section = String::new();
+    for line in std::fs::read_to_string(git.join("config"))?.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            section = line.to_ascii_lowercase();
+            if section == "[core]" || section == "[extensions]" {
+                kept += &format!("{section}\n");
+            }
+            continue;
+        }
+        let name = line.split('=').next().unwrap_or("").trim();
+        let name = name.to_ascii_lowercase();
+        let format = match section.as_str() {
+            "[core]" => [
+                "repositoryformatversion",
+                "filemode",
+                "bare",
+                "ignorecase",
+                "symlinks",
+            ]
+            .contains(&name.as_str()),
+            "[extensions]" => ["objectformat", "refstorage"].contains(&name.as_str()),
+            _ => false,
+        };
+        if format {
+            kept += &format!("{line}\n");
+        }
+    }
+    let config = own.join(".gitconfig-repository");
+    std::fs::write(&config, kept)?;
+    mounts.push((config.clone(), git.join("config")));
+    let more = admin.join("config.worktree");
+    if more.exists() {
+        mounts.push((config, more));
+    }
+    Ok(Some(mounts))
 }
 
 /// Where the packages of a Python virtual environment are. Its own `python` is
@@ -187,13 +253,20 @@ pub struct ProcessExec {
     /// uses. Computing it per-execution would let a mid-flight PATH change
     /// alter the sandbox's shape.
     toolchain_prefixes: Vec<std::path::PathBuf>,
-    postgres: Option<super::service::Postgres>,
+    offer: super::service::Offer,
+    environments: super::dependencies::Environments,
 }
 
 impl ProcessExec {
-    /// Lets checks ask for a temporary PostgreSQL.
-    pub fn with_postgres(mut self, postgres: Option<super::service::Postgres>) -> Self {
-        self.postgres = postgres;
+    /// Lets checks ask for a temporary PostgreSQL or Redis.
+    pub fn with_services(mut self, offer: super::service::Offer) -> Self {
+        self.offer = offer;
+        self
+    }
+
+    /// Lends its programs what `environment.prepare` has installed.
+    pub fn with_environments(mut self, from: super::dependencies::Environments) -> Self {
+        self.environments = from;
         self
     }
 
@@ -212,7 +285,8 @@ impl ProcessExec {
             supervisor: ProcessSupervisor::new(),
             sandbox,
             toolchain_prefixes,
-            postgres: None,
+            offer: Default::default(),
+            environments: Default::default(),
         }
     }
 
@@ -227,7 +301,8 @@ impl ProcessExec {
             supervisor: ProcessSupervisor::with_term_grace(grace),
             sandbox: LinuxSandboxBackend::shared(),
             toolchain_prefixes,
-            postgres: None,
+            offer: Default::default(),
+            environments: Default::default(),
         }
     }
 }
@@ -288,7 +363,7 @@ impl Capability for ProcessExec {
             profile.as_str(),
             spec.program,
             spec.args,
-            spec.services.join(",")
+            serde_json::to_string(&spec.services).unwrap_or_default()
         );
         Some(crate::admission::Demand {
             kind: sha2::Sha256::digest(same)
@@ -296,7 +371,12 @@ impl Capability for ProcessExec {
                 .map(|b| format!("{b:02x}"))
                 .collect(),
             memory_limit: profile.memory_max_bytes()?,
-            background: false,
+            background: spec.terminal.is_some(),
+            set_aside: if spec.terminal.is_some() {
+                256 << 20
+            } else {
+                0
+            },
         })
     }
 
@@ -374,16 +454,47 @@ impl Capability for ProcessExec {
             approved.environment.insert(name.to_string(), own);
         }
         let worktree = approved.working_directory.clone();
-        let mut lent = vec![lent_dependencies(
+        // What was installed for exactly this lock file comes before what the
+        // repository happens to have.
+        let installed = self.environments.lend(
             &worktree,
-            "node_modules",
+            &self.policy,
             &ctx.workspaces,
-        )];
-        if approved.alias == "python3" {
-            let venv = lent_dependencies(&worktree, ".venv", &ctx.workspaces);
+            &own.0,
+            &mut approved.environment,
+        );
+        let modules = worktree.join("node_modules");
+        let mut lent = Vec::new();
+        if installed.iter().all(|(_, target)| *target != modules) {
+            lent.push(lent_dependencies(
+                &worktree,
+                "node_modules",
+                &ctx.workspaces,
+            ));
+        }
+        let mut git = None;
+        if approved.terminal.is_some() {
+            // Only where an agent works. The repository itself is the person's own.
+            let inside = |e: std::io::Error| {
+                CapabilityError::new(ErrorCode::Internal, format!("preparing git: {e}"))
+            };
+            git = readable_git(&worktree, &ctx.workspaces, &own.0).map_err(inside)?;
+            if git.is_none() {
+                return Err(CapabilityError::invalid_input(
+                    "a terminal opens only in a worktree of a registered repository",
+                ));
+            }
+            let quiet = ("GIT_OPTIONAL_LOCKS".to_string(), "0".to_string());
+            approved.environment.extend([quiet]);
+        }
+        if approved.alias == "python3" || approved.terminal.is_some() {
+            let installed = approved.environment.contains_key("PYTHONPATH");
+            let venv = (!installed)
+                .then(|| lent_dependencies(&worktree, ".venv", &ctx.workspaces))
+                .flatten();
             let source = venv.as_ref().map(|(source, _)| source.clone());
             let packages = python_packages(&source.clone().unwrap_or(worktree.join(".venv")));
-            if let Some(packages) = packages {
+            if let Some(packages) = packages.filter(|_| !installed) {
                 // Named as the program sees it: under the worktree.
                 let seen =
                     match source.and_then(|s| Some(packages.strip_prefix(s).ok()?.to_path_buf())) {
@@ -402,7 +513,8 @@ impl Capability for ProcessExec {
         }
         let services = super::service::add(
             &spec.services,
-            self.postgres.as_ref(),
+            &self.offer,
+            &self.policy,
             profile,
             &mut approved,
         )?;
@@ -422,8 +534,13 @@ impl Capability for ProcessExec {
             readable,
         );
         sandbox_policy.filesystem.read_only_mounts =
-            lent.into_iter().flatten().chain(own.hosts()).collect();
-        if !spec.services.is_empty() {
+            (installed.into_iter().chain(lent.into_iter().flatten()))
+                .chain(own.hosts())
+                .collect();
+        if let Some(mounts) = git {
+            sandbox_policy.filesystem.read_only_mounts.extend(mounts);
+        }
+        if !spec.services.is_empty() || approved.terminal.is_some() {
             let users = own.users().map_err(|e| {
                 CapabilityError::new(ErrorCode::Internal, format!("preparing the service: {e}"))
             })?;
@@ -462,13 +579,16 @@ impl Capability for ProcessExec {
         if let (Some(reservation), Some(group)) = (&ctx.reservation, prepared.accounts()) {
             reservation.watch(group);
         }
-        let run = self.supervisor.run_watched(
-            &approved,
-            &ctx.cancel,
-            effective,
-            Some(&prepared),
-            Some(Arc::clone(&ctx.output)),
-        );
+        let run = async {
+            let (cancel, output) = (&ctx.cancel, &ctx.output);
+            if let Some(size) = approved.terminal {
+                return terminal::run(&approved, size, cancel, effective, &prepared, output).await;
+            }
+            let output = Some(Arc::clone(output));
+            self.supervisor
+                .run_watched(&approved, cancel, effective, Some(&prepared), output)
+                .await
+        };
         tokio::pin!(run);
         let hold = |still| prepared.hold(still);
         let mut too_much = None;
@@ -624,6 +744,8 @@ impl Capability for ProcessExec {
 
         match outcome.termination {
             Termination::Exited if outcome.exit_code == Some(0) => Ok(result),
+            // `exit` in a shell hands on what its last command said.
+            Termination::Exited if approved.terminal.is_some() => Ok(result),
 
             // A NONZERO EXIT IS A FAILURE (§41/§82) — an explicit choice, not
             // an accident. A caller that had to inspect `output.exitCode` to
@@ -722,6 +844,7 @@ fn truncate_for_message(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::capabilities::types::test_support::ctx_for;
+    use crate::process::output::Input;
     use crate::process::test_support::fixture_policy;
 
     fn capability() -> ProcessExec {
@@ -810,8 +933,8 @@ mod tests {
         for (services, profile, why) in [
             (vec!["postgres"], "TEST", "EXECUTION_RUNTIME_POSTGRES"),
             (vec!["postgres"], "SCRIPT", "only a check"),
-            (vec!["redis"], "TEST", "only service"),
-            (vec!["postgres", "postgres"], "TEST", "only service"),
+            (vec!["redis"], "TEST", "EXECUTION_RUNTIME_REDIS"),
+            (vec!["mysql"], "TEST", "no service"),
         ] {
             let input = serde_json::json!({ "program": "node", "args": ["--version"], "sandboxProfile": profile, "services": services });
             let refused = exec.execute(&ctx, input).await.unwrap_err();
@@ -860,6 +983,340 @@ mod tests {
             "{out}"
         );
         assert!(!tree.join("__pycache__").exists());
+    }
+
+    /// Needs a Redis: `COMPANYOS_TEST_REDIS`, the server itself.
+    #[tokio::test]
+    async fn several_services_work_together_and_nobody_else_sees_them() {
+        let Ok(redis) = std::env::var("COMPANYOS_TEST_REDIS") else {
+            eprintln!("SKIPPED: COMPANYOS_TEST_REDIS is not set");
+            return;
+        };
+        let offer = super::super::service::Offer::at(None, Some(redis.as_ref())).unwrap();
+        let exec = with_programs().with_services(offer);
+        let dir = tempfile::tempdir().unwrap();
+        let api = r#"
+            const net = require('net');
+            require('http').createServer((q, r) => {
+              const c = net.connect(6379, '127.0.0.1');
+              c.write(q.url === '/add' ? 'LPUSH jobs one\r\n' : 'GET done\r\n');
+              c.once('data', d => { c.end(); r.end(process.env.GREETING + String(d)); });
+            }).listen(8080, '127.0.0.1');
+            console.log('the api is up');"#;
+        let worker = r#"
+            const c = require('net').connect(6379, '127.0.0.1');
+            c.write('BRPOP jobs 0\r\n');
+            c.once('data', () => c.write('SET done yes-it-is\r\n'));
+            console.log('the worker waits');"#;
+        let check = r#"
+            const get = async p => (await fetch(process.env.API_URL + p)).text();
+            (async () => {
+              await get('/add');
+              for (let i = 0; i < 100; i++) {
+                const seen = await get('/done');
+                if (seen.includes('yes-it-is')) { console.log(seen); process.exit(+process.argv[2]); }
+                await new Promise(r => setTimeout(r, 20));
+              }
+              process.exit(9);
+            })();"#;
+        for (file, text) in [("api.js", api), ("worker.js", worker), ("check.js", check)] {
+            std::fs::write(dir.path().join(file), text).unwrap();
+        }
+        let (ctx, ()) = ctx_for(dir.path());
+        let input = |code: &str, api: &str| {
+            serde_json::json!({
+                "program": "node", "args": ["check.js", code], "sandboxProfile": "TEST",
+                "timeoutMs": 20000,
+                "services": ["redis",
+                    {"name": "api", "program": "node", "args": [api], "port": 8080,
+                     "environment": {"GREETING": "it's ok; $(id) "}},
+                    {"name": "worker", "program": "node", "args": ["worker.js"]}],
+            })
+        };
+        // Two at once use the same ports and do not meet.
+        let (one, two) = tokio::join!(
+            exec.execute(&ctx, input("0", "api.js")),
+            exec.execute(&ctx, input("0", "api.js"))
+        );
+        for out in [one, two] {
+            let out = out.unwrap();
+            let seen = out["stdout"].as_str().unwrap();
+            assert!(seen.contains("it's ok; $(id) "), "{out}");
+        }
+        assert!(std::net::TcpStream::connect("127.0.0.1:8080").is_err());
+
+        // What the services said is there when the check fails.
+        let failed = exec.execute(&ctx, input("3", "api.js")).await.unwrap_err();
+        let out = failed.output.unwrap();
+        assert_eq!(out["exitCode"], 3);
+        let said = out["stderr"].as_str().unwrap();
+        assert!(
+            said.contains("the api is up") && said.contains("the worker waits"),
+            "{said}"
+        );
+
+        let broken = exec
+            .execute(&ctx, input("0", "missing.js"))
+            .await
+            .unwrap_err();
+        let out = broken.output.unwrap();
+        assert_eq!(out["exitCode"], 125);
+        let said = out["stderr"].as_str().unwrap();
+        assert!(said.contains("The service api did not start"), "{said}");
+        assert!(said.contains("Cannot find module"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_service_cannot_be_used_to_run_what_is_not_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, ()) = ctx_for(dir.path());
+        let exec = with_programs();
+        for (service, why) in [
+            (
+                serde_json::json!({"name": "a;id", "program": "node"}),
+                "cannot be the name",
+            ),
+            (
+                serde_json::json!({"name": "redis", "program": "node"}),
+                "cannot be the name",
+            ),
+            (
+                serde_json::json!({"name": "a", "program": "sh"}),
+                "not an allowed program",
+            ),
+            (
+                serde_json::json!({"name": "a", "program": "/bin/sh"}),
+                "not an allowed program",
+            ),
+            (
+                serde_json::json!({"name": "a", "program": "node", "environment": {"LD_PRELOAD": "x"}}),
+                "cannot be set",
+            ),
+        ] {
+            let input = serde_json::json!({
+                "program": "node", "args": ["--version"],
+                "sandboxProfile": "TEST", "services": [service],
+            });
+            let refused = exec.execute(&ctx, input).await.unwrap_err();
+            assert!(refused.message.contains(why), "{}", refused.message);
+        }
+    }
+
+    /// A repository with a worktree of an agent, and a terminal in it.
+    struct Desk {
+        base: std::path::PathBuf,
+        tree: std::path::PathBuf,
+        ctx: CapabilityContext,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Desk {
+        fn new() -> Option<Self> {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().canonicalize().unwrap();
+            let git = |args: &[&str]| {
+                let done = std::process::Command::new("git")
+                    .current_dir(&base)
+                    .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                    .args(args)
+                    .output()
+                    .ok()?;
+                assert!(done.status.success(), "{args:?} {done:?}");
+                Some(())
+            };
+            git(&["init", "-q"])?;
+            std::fs::write(base.join("a.txt"), "one\n").unwrap();
+            git(&["add", "a.txt"])?;
+            git(&["commit", "-qm", "the first commit"])?;
+            git(&["worktree", "add", "-q", "trees/a"])?;
+            let url = "https://somebody:CANARY-TOKEN@example.com/x.git";
+            git(&["remote", "add", "origin", url])?;
+            std::fs::write(base.join("private.txt"), "CANARY-OTHER").unwrap();
+            let (ctx, ()) = ctx_for(&base);
+            let tree = base.join("trees/a");
+            Some(Self {
+                base,
+                tree,
+                ctx,
+                _dir: dir,
+            })
+        }
+
+        fn input(&self, more: serde_json::Value) -> serde_json::Value {
+            let mut input = serde_json::json!({
+                "program": "shell", "workingDirectory": "trees/a",
+                "sandboxProfile": "TERMINAL", "terminal": {"cols": 80, "rows": 24},
+            });
+            let more = more.as_object().unwrap().clone();
+            input.as_object_mut().unwrap().extend(more);
+            input
+        }
+
+        /// Types each line and waits until the screen shows what belongs to it.
+        async fn talk(&self, lines: &[(&str, &str)]) -> String {
+            let mut screen = String::new();
+            let mut at = crate::process::output::Position::default();
+            for (line, expected) in lines {
+                let typed = std::time::Instant::now();
+                let bytes = line.as_bytes().to_vec();
+                while !self.ctx.output.send(Input::Data(bytes.clone())) {
+                    assert!(typed.elapsed().as_secs() < 20, "the terminal never opened");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let from = screen.len();
+                while !screen[from..].contains(expected) {
+                    let next = self.ctx.output.next(&mut at);
+                    let chunks = tokio::time::timeout(Duration::from_secs(20), next).await;
+                    let Ok(Some(chunk)) = chunks else {
+                        panic!(
+                            "{line:?} never showed {expected:?}, but {}",
+                            &screen[from..]
+                        );
+                    };
+                    screen += &String::from_utf8_lossy(&chunk.data);
+                }
+                // A shell that is just changing the mode of its terminal can take
+                // what is typed in that moment for the end of its input.
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            screen
+        }
+    }
+
+    fn with_programs() -> ProcessExec {
+        let path = std::env::var("PATH").unwrap();
+        ProcessExec::new(Arc::new(
+            ProcessPolicy::with_interpreters(&path, "").unwrap(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_terminal_is_a_real_one() {
+        let Some(desk) = Desk::new() else { return };
+        let exec = with_programs();
+        let run = exec.execute(&desk.ctx, desk.input(serde_json::json!({})));
+        let talk = async {
+            desk.talk(&[
+                ("stty size\n", "24 80"),
+                ("tty; [ -t 0 ] && echo is-$((1+1))\n", "is-2"),
+                ("read -p 'who? ' x; echo hello-$x-\n", "who? "),
+                ("ada\n", "hello-ada-"),
+                // Ctrl-C ends the program and not the shell.
+                ("echo st''art; sleep 60\n", "start"),
+                ("\x03", "$ "),
+                ("echo after=$?\n", "after=130"),
+                // Ctrl-Z and job control.
+                ("echo s''leeps; sleep 61\n", "sleeps"),
+                ("\x1a", "$ "),
+                (
+                    "kill %1; echo changed > a.txt; git diff | cat\n",
+                    "+changed",
+                ),
+                ("git log --format=%s | cat\n", "the first commit"),
+            ])
+            .await;
+            assert!(desk.ctx.output.send(Input::Size(terminal::Size {
+                cols: 132,
+                rows: 50
+            })));
+            desk.talk(&[("stty size\n", "50 132")]).await;
+            desk.talk(&[("false\n", ""), ("exit\n", "exit")]).await;
+        };
+        let (out, ()) = tokio::try_join!(run, async {
+            talk.await;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(out["termination"], "EXITED");
+        assert_eq!(out["stdout"], "", "what was on the screen is in no record");
+        assert!(!desk.ctx.output.send(Input::Data(vec![b'x'])));
+    }
+
+    #[tokio::test]
+    async fn a_terminal_is_held_by_the_same_walls_as_a_check() {
+        let Some(desk) = Desk::new() else { return };
+        let exec = with_programs();
+        let run = exec.execute(&desk.ctx, desk.input(serde_json::json!({})));
+        let repository = desk.base.display().to_string();
+        let attack = format!(
+            "cat {repository}/private.txt ~/../../etc/shadow /etc/ssh/*; cat {repository}/.git/config;\
+             echo x > {repository}/a.txt; echo x > .git; git commit -qam no; git branch no;\
+             ls /home/*; (exec 3<>/dev/tcp/127.0.0.1/22); cat /proc/1/environ | tr '\\0' ' ';\
+             mount -t tmpfs x /tmp; umount {repository}/.git/config; echo do''ne\n"
+        );
+        let talk = async {
+            let screen = desk.talk(&[(&attack, "done")]).await;
+            for secret in ["CANARY-OTHER", "CANARY-TOKEN", "HOME=/home", "root:"] {
+                assert!(!screen.contains(secret), "{secret} in {screen}");
+            }
+            desk.talk(&[("git status --short; echo o''k\n", "ok")])
+                .await;
+            // Something that wants to outlive the terminal.
+            let stay = "setsid nohup sh -c 'sleep 1; echo late > late.txt' >/dev/null 2>&1 & echo go''ne\n";
+            desk.talk(&[(stay, "gone"), ("exit\n", "exit")]).await;
+        };
+        tokio::try_join!(run, async {
+            talk.await;
+            Ok(())
+        })
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!desk.tree.join("late.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(desk.base.join("a.txt")).unwrap(),
+            "one\n"
+        );
+        assert!(!desk.base.join(".git/refs/heads/no").exists());
+        assert!(desk.tree.join(".git").is_file());
+    }
+
+    #[tokio::test]
+    async fn an_unused_terminal_ends_and_so_does_a_cancelled_one() {
+        let Some(desk) = Desk::new() else { return };
+        let exec = with_programs();
+        let input = desk.input(serde_json::json!({
+            "terminal": {"cols": 80, "rows": 24, "idleMs": 700}
+        }));
+        let ended = exec.execute(&desk.ctx, input).await.unwrap_err();
+        assert_eq!(ended.code, ErrorCode::TimedOut, "{}", ended.message);
+
+        let run = exec.execute(&desk.ctx, desk.input(serde_json::json!({})));
+        let stop = async {
+            desk.talk(&[("echo u''p; sleep 50\n", "up")]).await;
+            desk.ctx.cancel.cancel();
+        };
+        let (ended, ()) = tokio::join!(run, stop);
+        assert_eq!(ended.unwrap_err().code, ErrorCode::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn a_terminal_opens_only_in_a_worktree_and_only_as_one() {
+        let Some(desk) = Desk::new() else { return };
+        let exec = with_programs();
+        for (change, why) in [
+            (
+                serde_json::json!({"workingDirectory": "."}),
+                "only in a worktree",
+            ),
+            (
+                serde_json::json!({"sandboxProfile": "TEST"}),
+                "need each other",
+            ),
+            (serde_json::json!({"terminal": null}), "need each other"),
+            (serde_json::json!({"args": ["-c", "id"]}), "no arguments"),
+        ] {
+            let refused = exec
+                .execute(&desk.ctx, desk.input(change))
+                .await
+                .unwrap_err();
+            assert!(refused.message.contains(why), "{}", refused.message);
+        }
+        // A `.git` that names another place opens nothing.
+        std::fs::write(desk.tree.join(".git"), "gitdir: /etc/.git/worktrees/a\n").unwrap();
+        let refused = exec
+            .execute(&desk.ctx, desk.input(serde_json::json!({})))
+            .await;
+        assert!(refused.unwrap_err().message.contains("only in a worktree"));
     }
 
     #[test]
@@ -928,10 +1385,15 @@ mod tests {
             let payload = serde_json::json!({ "program": "fixture", "args": ["fill-disk", how], "sandboxProfile": "SCRIPT" });
             let killed = format!("{:?}", capability().execute(&ctx, payload).await);
             assert!(killed.contains("DiskLimitExceeded"), "{how}: {killed}");
-            assert!(
-                free() + (64 << 20) / 4096 > before,
-                "{how}: the space came back"
-            );
+            // Deleted at once, but ext4 may count it as free a moment later.
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while free() + (64 << 20) / 4096 <= before {
+                assert!(
+                    until > std::time::Instant::now(),
+                    "{how}: the space is not back"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
     }
 

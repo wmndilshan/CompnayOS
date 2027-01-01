@@ -237,6 +237,7 @@ impl Compilers {
                         kind: format!("typescript {}", repository_of(root).display()),
                         memory_limit: policy.memory_max_bytes.unwrap_or(0),
                         background: true,
+                        set_aside: 0,
                     })
                     .map_err(|why| format!("no room for a compiler: {why}"))?,
             ),
@@ -302,17 +303,11 @@ impl Compilers {
     }
 }
 
-/// The installed dependencies of the repository that `root` is a worktree of.
+/// The repository that `root` is a worktree of, and what git keeps there about it.
 ///
 /// An agent's programs can rewrite the worktree's `.git` file, so it only counts
 /// when that repository, which they cannot write, names this worktree too.
-/// shortcut: the top `node_modules` only, add those of packages when npm or yarn
-/// workspaces that do not hoist need it.
-pub(crate) fn dependencies_of(
-    root: &Path,
-    repositories: &[PathBuf],
-    folder: &str,
-) -> Option<PathBuf> {
+pub(crate) fn worktree_of(root: &Path, repositories: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
     let link = root.join(".git");
     if !std::fs::symlink_metadata(&link).ok()?.is_file() {
         return None;
@@ -321,14 +316,25 @@ pub(crate) fn dependencies_of(
     let admin = Path::new(text.strip_prefix("gitdir:")?.trim())
         .canonicalize()
         .ok()?;
-    let repository = admin.ancestors().nth(3)?;
+    let repository = admin.ancestors().nth(3)?.to_path_buf();
     let back = std::fs::read_to_string(admin.join("gitdir")).ok()?;
-    let modules = repository.join(folder);
     let ours = admin.parent() == Some(&repository.join(".git/worktrees"))
-        && repositories.iter().any(|known| known == repository)
-        && Path::new(back.trim()).canonicalize().ok()? == link.canonicalize().ok()?
-        && std::fs::symlink_metadata(&modules).ok()?.is_dir();
-    ours.then_some(modules)
+        && repositories.contains(&repository)
+        && Path::new(back.trim()).canonicalize().ok()? == link.canonicalize().ok()?;
+    ours.then_some((repository, admin))
+}
+
+/// The installed dependencies of the repository that `root` is a worktree of.
+/// shortcut: the top `node_modules` only, add those of packages when npm or yarn
+/// workspaces that do not hoist need it.
+pub(crate) fn dependencies_of(
+    root: &Path,
+    repositories: &[PathBuf],
+    folder: &str,
+) -> Option<PathBuf> {
+    let modules = worktree_of(root, repositories)?.0.join(folder);
+    let there = std::fs::symlink_metadata(&modules).ok()?.is_dir();
+    there.then_some(modules)
 }
 
 /// The repository a worktree belongs to, or the folder itself. Only a name.

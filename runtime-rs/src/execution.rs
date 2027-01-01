@@ -29,6 +29,7 @@ pub const DEFAULT_MAX_CONCURRENT_EXECUTIONS: usize = 8;
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 /// The longest wait for room. It comes before the time limit of the work itself;
 /// the control plane waits this much longer for an answer.
+const SESSIONS: usize = 8;
 const LONGEST_WAIT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +107,9 @@ pub struct Engine {
     /// atomic store claim is (§48). A semaphore can only serialize; it cannot
     /// tell two identical requests apart, and it forgets everything on restart.
     permits: Arc<Semaphore>,
+    /// What stays open for long, such as a terminal, has places of its own, so
+    /// that it never keeps a check waiting. Nobody waits for one.
+    sessions: Arc<Semaphore>,
     capacity: usize,
     /// Without one, everything starts as soon as a permit is free.
     admission: Option<Arc<Admission>>,
@@ -166,6 +170,7 @@ impl Engine {
         Self {
             workspaces: Arc::new(workspaces),
             permits: Arc::new(Semaphore::new(capacity)),
+            sessions: Arc::new(Semaphore::new(SESSIONS)),
             capacity,
             admission: None,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
@@ -568,13 +573,22 @@ impl Engine {
         // Room first, then a permit: what waits for memory must not keep the small
         // work out. The time limit starts when the work can.
         let mut reservation = None;
-        let demand = self.admission.as_ref().and_then(|admission| {
-            let capability = self.registry.get(&input.kind)?;
-            let demand =
-                capability.demand(&input.payload, &input.workspace_id, &self.workspaces)?;
-            Some((admission, demand))
+        let demand = self.registry.get(&input.kind).and_then(|capability| {
+            capability.demand(&input.payload, &input.workspace_id, &self.workspaces)
         });
-        if let Some((admission, demand)) = demand {
+        let mut session = None;
+        if demand.as_ref().is_some_and(|d| d.background) {
+            let Ok(place) = self.sessions.clone().try_acquire_owned() else {
+                let _ = self.store.abandon_unstarted(&input.execution_id);
+                let why = format!("{SESSIONS} terminals are open already: close one first");
+                let error = ExecutionError::new(ErrorCode::ResourceBusy, why);
+                return self
+                    .finish_unrecorded(&input.execution_id, Status::Failed, error, started)
+                    .await;
+            };
+            session = Some(place);
+        }
+        if let (Some(admission), Some(demand)) = (&self.admission, demand) {
             let claimant = input.claimant.clone();
             match admission
                 .enter(demand, claimant, &cancel, LONGEST_WAIT)
@@ -613,47 +627,52 @@ impl Engine {
         let admitted = Instant::now();
 
         let outcome = {
-            let permit =
-                match tokio::time::timeout(timeout, self.permits.clone().acquire_owned()).await {
-                    Ok(Ok(permit)) => permit,
-                    Ok(Err(_)) => {
-                        // Semaphore closed — shutting down. The capability
-                        // provably never ran, so the claim is released rather
-                        // than left as a STARTED row that would later look
-                        // like an unknown outcome and block the retry forever.
-                        let _ = self.store.abandon_unstarted(&input.execution_id);
-                        return self
-                            .finish_unrecorded(
-                                &input.execution_id,
-                                Status::Failed,
-                                ExecutionError::new(
-                                    ErrorCode::ResourceBusy,
-                                    "runtime is shutting down",
+            let place = async {
+                match session {
+                    Some(place) => Ok(place),
+                    None => self.permits.clone().acquire_owned().await,
+                }
+            };
+            let permit = match tokio::time::timeout(timeout, place).await {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => {
+                    // Semaphore closed — shutting down. The capability
+                    // provably never ran, so the claim is released rather
+                    // than left as a STARTED row that would later look
+                    // like an unknown outcome and block the retry forever.
+                    let _ = self.store.abandon_unstarted(&input.execution_id);
+                    return self
+                        .finish_unrecorded(
+                            &input.execution_id,
+                            Status::Failed,
+                            ExecutionError::new(
+                                ErrorCode::ResourceBusy,
+                                "runtime is shutting down",
+                            ),
+                            started,
+                        )
+                        .await;
+                }
+                Err(_) => {
+                    // Timed out WAITING for capacity — again, the
+                    // capability never ran.
+                    let _ = self.store.abandon_unstarted(&input.execution_id);
+                    return self
+                        .finish_unrecorded(
+                            &input.execution_id,
+                            Status::TimedOut,
+                            ExecutionError::new(
+                                ErrorCode::TimedOut,
+                                format!(
+                                    "timed out after {}ms waiting for capacity",
+                                    timeout.as_millis()
                                 ),
-                                started,
-                            )
-                            .await;
-                    }
-                    Err(_) => {
-                        // Timed out WAITING for capacity — again, the
-                        // capability never ran.
-                        let _ = self.store.abandon_unstarted(&input.execution_id);
-                        return self
-                            .finish_unrecorded(
-                                &input.execution_id,
-                                Status::TimedOut,
-                                ExecutionError::new(
-                                    ErrorCode::TimedOut,
-                                    format!(
-                                        "timed out after {}ms waiting for capacity",
-                                        timeout.as_millis()
-                                    ),
-                                ),
-                                started,
-                            )
-                            .await;
-                    }
-                };
+                            ),
+                            started,
+                        )
+                        .await;
+                }
+            };
 
             let remaining = timeout.saturating_sub(admitted.elapsed());
 
@@ -1320,6 +1339,32 @@ mod tests {
             .await;
         assert_eq!(second.disposition, Disposition::Replayed);
         assert_eq!(second.status, Status::Failed);
+    }
+
+    /// Open terminals never keep a check waiting, and there are only so many.
+    #[tokio::test]
+    async fn terminals_have_places_of_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        let engine = engine_for(dir.path(), 1);
+        let mut taken = Vec::new();
+        for _ in 0..SESSIONS {
+            taken.push(engine.sessions.clone().try_acquire_owned().unwrap());
+        }
+        let small = serde_json::json!({ "paths": ["a.txt"] });
+        let small = engine.execute(input("s", "hash.files", small, 1_000)).await;
+        assert_eq!(small.status, Status::Succeeded);
+        let shell = serde_json::json!({ "program": "shell", "sandboxProfile": "TERMINAL", "terminal": {"cols": 80, "rows": 24} });
+        let refused = engine
+            .execute(input("t", "process.exec", shell.clone(), 1_000))
+            .await;
+        assert_eq!(refused.error.unwrap().code, ErrorCode::ResourceBusy);
+        // Nothing was recorded, so the same request may come again.
+        taken.clear();
+        let again = engine
+            .execute(input("t", "process.exec", shell, 1_000))
+            .await;
+        assert!(again.error.unwrap().message.contains("only in a worktree"));
     }
 
     /// Heavy work waits for room without using up its time limit, and can be

@@ -102,10 +102,14 @@ pub struct ProcessSpec {
     /// Text the program reads from stdin, which then ends. Absent means closed.
     #[serde(default)]
     pub stdin: Option<String>,
-    /// Names of services that run beside the program, in its sandbox. See
+    /// What runs beside the program, in its sandbox. See
     /// [`crate::capabilities::service`].
     #[serde(default)]
-    pub services: Vec<String>,
+    pub services: Vec<crate::capabilities::service::Service>,
+    /// Runs the program on a terminal of this size. Only under `TERMINAL`, and
+    /// nothing else runs under it.
+    #[serde(default)]
+    pub terminal: Option<super::terminal::Terminal>,
 }
 
 /// A spec that has passed every policy check. Constructed ONLY by
@@ -128,6 +132,7 @@ pub struct ApprovedProcess {
     pub stdout_limit_bytes: usize,
     pub stderr_limit_bytes: usize,
     pub stdin: Option<String>,
+    pub terminal: Option<super::terminal::Terminal>,
 }
 
 /* --- errors (§40/§41/§84) ----------------------------------------------
@@ -257,6 +262,24 @@ pub const PRODUCTION_EXECUTABLE_ALIASES: &[&str] = &["node", "npm", "cargo", "gi
 /// of a Python project, where it can do no more than `node` already can.
 pub const SCRIPT_INTERPRETERS: &[&str] = &["python3", "bash"];
 
+/// `cargo` is often a link to rustup, which looks in the person's home for what
+/// to run. A sandbox has no such home, so the real one is found now.
+fn behind_rustup(found: &Path, alias: &str) -> Option<PathBuf> {
+    let rustup = found.canonicalize().ok()?;
+    if rustup.file_name()? != "rustup" {
+        return None;
+    }
+    let asked = std::process::Command::new(rustup)
+        .args(["which", alias])
+        .output()
+        .ok()?;
+    let path = PathBuf::from(String::from_utf8(asked.stdout).ok()?.trim());
+    path.is_absolute().then_some(path)
+}
+
+/// What a terminal runs when it is asked for a shell.
+pub const SHELL: &str = "shell";
+
 /// The read-only alias table this worker will honour.
 #[derive(Debug, Clone, Default)]
 pub struct ExecutableRegistry {
@@ -298,6 +321,7 @@ impl ExecutableRegistry {
             })?;
             // Canonicalize so the stored path is the real target, and re-verify
             // it is executable after following any symlink.
+            let found = behind_rustup(&found, alias).unwrap_or(found);
             let real =
                 found
                     .canonicalize()
@@ -509,6 +533,12 @@ impl ProcessPolicy {
             aliases.push(known);
             script_only.push(name.to_string());
         }
+        // Nobody has to have these.
+        for name in ["go", "pnpm"] {
+            if ExecutableRegistry::resolve_from_path(&[name], path_var).is_ok() {
+                aliases.push(name);
+            }
+        }
         Ok(Self {
             executables: ExecutableRegistry::resolve_from_path(&aliases, path_var)?,
             script_only,
@@ -580,9 +610,28 @@ impl ProcessPolicy {
                 spec.program
             )));
         }
-        let program = self
-            .executables
-            .get(&spec.program)
+        if spec.terminal.is_some() != (spec.sandbox_profile.as_deref() == Some("TERMINAL")) {
+            return Err(PolicyRefusal::SpecBounds(
+                "a terminal and the TERMINAL profile need each other".into(),
+            ));
+        }
+        // The one place for a shell: somebody types into it, so there is no command
+        // line that could be put together wrongly, and the sandbox is the same.
+        let shell = (spec.terminal.is_some() && spec.program == SHELL).then(|| {
+            let bash = Path::new("/bin/bash");
+            if bash.is_file() {
+                bash
+            } else {
+                Path::new("/bin/sh")
+            }
+        });
+        if shell.is_some() && !spec.args.is_empty() {
+            return Err(PolicyRefusal::SpecBounds(
+                "the shell of a terminal takes no arguments".into(),
+            ));
+        }
+        let program = shell
+            .or_else(|| self.executables.get(&spec.program))
             .ok_or_else(|| {
                 PolicyRefusal::ExecutableNotAllowed(format!(
                     "{:?} is not a registered executable",
@@ -594,6 +643,7 @@ impl ProcessPolicy {
         let profile = spec.sandbox_profile.as_deref();
         if self.script_only.contains(&spec.program)
             && profile != Some("SCRIPT")
+            && profile != Some("TERMINAL")
             && !(spec.program == "python3" && profile == Some("TEST"))
         {
             return Err(PolicyRefusal::ExecutableNotAllowed(format!(
@@ -672,6 +722,12 @@ impl ProcessPolicy {
             )));
         }
         let mut environment = base_environment(&self.executables, &working_directory);
+        if spec.terminal.is_some() {
+            let path = format!("{}:/usr/bin:/bin", self.executables.path_value());
+            environment.insert("PATH".into(), path);
+            environment.insert("TERM".into(), "xterm-256color".into());
+            environment.insert("PS1".into(), "\\W \\$ ".into());
+        }
         for (name, value) in &spec.environment {
             // An unknown name is REFUSED, not dropped. A silent drop would let
             // a caller believe a variable took effect when it did not, and the
@@ -707,16 +763,23 @@ impl ProcessPolicy {
             }
         }
 
+        let program_is_bash = spec.program == SHELL && program.ends_with("bash");
         Ok(ApprovedProcess {
             alias: spec.program.clone(),
             program,
-            args: spec.args.clone(),
+            // The machine's own start file could change what is shown.
+            args: if program_is_bash {
+                vec!["--norc".into()]
+            } else {
+                spec.args.clone()
+            },
             working_directory,
             environment,
             timeout_ms: spec.timeout_ms,
             stdout_limit_bytes,
             stderr_limit_bytes,
             stdin: spec.stdin.clone(),
+            terminal: spec.terminal,
         })
     }
 }
@@ -749,6 +812,7 @@ mod tests {
             sandbox_profile: None,
             stdin: None,
             services: Vec::new(),
+            terminal: None,
         }
     }
 

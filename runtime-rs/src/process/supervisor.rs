@@ -522,6 +522,7 @@ mod tests {
             sandbox_profile: None,
             stdin: None,
             services: Vec::new(),
+            terminal: None,
         }
     }
 
@@ -639,6 +640,7 @@ mod tests {
             sandbox_profile: None,
             stdin: None,
             services: Vec::new(),
+            terminal: None,
         };
         let out = run(&f, s, 10_000).await;
         let lines: Vec<&str> = out.stdout.lines().collect();

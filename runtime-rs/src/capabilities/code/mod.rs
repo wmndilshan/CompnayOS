@@ -36,6 +36,8 @@ pub struct CodeQuery {
     compilers: Option<Arc<compiler::Compilers>>,
     /// What this worker can run and how it confines it, fixed at startup.
     execution: serde_json::Value,
+    /// Repositories this worker has read since it started.
+    known: std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
 }
 
 impl CodeQuery {
@@ -48,6 +50,7 @@ impl CodeQuery {
             compilers: compilers.map(Arc::new),
             execution,
             index: Arc::new(index),
+            known: Default::default(),
         }
     }
 }
@@ -91,6 +94,27 @@ impl Capability for CodeQuery {
         }
     }
 
+    /// The first look at a repository reads and indexes all of it. That waits for
+    /// room like any other heavy work; what comes after is small.
+    fn demand(
+        &self,
+        input: &serde_json::Value,
+        workspace: &str,
+        workspaces: &crate::workspace::WorkspaceRegistry,
+    ) -> Option<crate::admission::Demand> {
+        let root = workspaces.root(workspace)?;
+        let worktree = input.get("worktreeId").and_then(|id| id.as_str());
+        let place = worktree.map_or_else(|| root.to_path_buf(), |id| root.join(id));
+        let repository = compiler::repository_of(&place);
+        let known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        (!known.contains(&repository)).then(|| crate::admission::Demand {
+            kind: format!("index {}", repository.display()),
+            memory_limit: 768 << 20,
+            background: false,
+            set_aside: 0,
+        })
+    }
+
     async fn execute(
         &self,
         ctx: &CapabilityContext,
@@ -104,6 +128,7 @@ impl Capability for CodeQuery {
         })?;
         query.validate().map_err(CapabilityError::invalid_input)?;
         let root = root_for(ctx, worktree.as_ref())?;
+        let repository = compiler::repository_of(&root);
         let index = self.index.clone();
         let compilers = self.compilers.clone();
         let execution =
@@ -121,6 +146,10 @@ impl Capability for CodeQuery {
         })
         .await
         .map_err(|e| CapabilityError::internal(format!("code.query failed: {e}")))?;
+        if answer.is_ok() {
+            let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+            known.insert(repository);
+        }
         let answer = answer.map(|answer| match &execution {
             Some(execution) => environment::with_execution(answer, execution),
             None => answer,

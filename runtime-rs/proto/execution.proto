@@ -21,6 +21,8 @@ service ExecutionRuntime {
   // called before Execute; ends when the execution does. A worker from before
   // this RPC answers UNIMPLEMENTED, so protocol_version stays 1.
   rpc Watch(WatchRequest) returns (stream OutputChunk);
+  // Types into a running terminal, or changes its size.
+  rpc Input(InputRequest) returns (InputResponse);
 }
 
 // Correlation only — never authority. Authorization happened in the
@@ -166,6 +168,20 @@ message HealthResponse {
 message WatchRequest {
   uint32 protocol_version = 1;
   string execution_id = 2;
+}
+
+message InputRequest {
+  uint32 protocol_version = 1;
+  string execution_id = 2;
+  bytes data = 3;
+  // Both set: the new size. `data` comes after it.
+  uint32 cols = 4;
+  uint32 rows = 5;
+}
+
+message InputResponse {
+  // False: it has ended, is no terminal, or its program reads nothing.
+  bool accepted = 1;
 }
 
 enum OutputSource {

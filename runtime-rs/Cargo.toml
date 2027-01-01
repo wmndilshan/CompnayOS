@@ -11,12 +11,12 @@ tonic = "0.14"
 # code references it by path, so it must be a direct dependency.
 tonic-prost = "0.14"
 prost = "0.14"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "signal", "process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "signal", "process", "net"] }
 # Real Unix process-group semantics for process.exec (Slice 13): setsid, killpg,
 # waitpid and prctl(PR_SET_PDEATHSIG). These are genuine syscalls — the
 # alternative would be shelling out to `kill`, which is exactly the sort of
 # indirection this capability exists to avoid.
-nix = { version = "0.31", features = ["process", "signal", "sched", "mount", "fs", "inotify"] }
+nix = { version = "0.31", features = ["process", "signal", "sched", "mount", "fs", "inotify", "term"] }
 # Slice 15 (hard sandbox). Landlock (landlock_create_ruleset/add_rule/
 # restrict_self) has no wrapper in `nix`, and the sandbox applies namespaces
 # inside a `pre_exec` hook where only async-signal-safe raw calls are legal.
