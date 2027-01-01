@@ -7,9 +7,11 @@
  *  new and must run with COMPANYOS_SETUP_CODE=test-setup-code-0123456789. */
 import assert from "node:assert/strict";
 import { AppClient, startApp, type Result } from "./app-client.ts";
+import { openPostgres, pgBin } from "./test-postgres.ts";
 
 const SETUP = "test-setup-code-0123456789";
-const own = process.argv[2] ? null : await startApp(8097, { COMPANYOS_SETUP_CODE: SETUP });
+const postgres = pgBin && !process.argv[2] ? openPostgres() : null;
+const own = process.argv[2] ? null : await startApp(8097, { COMPANYOS_SETUP_CODE: SETUP, ...(postgres ? { DATABASE_URL: postgres.create("trust") } : {}) });
 const app = await AppClient.connect(process.argv[2] ?? own!.base);
 
 let failed = 0;
@@ -140,6 +142,7 @@ try {
   });
 } finally {
   await own?.stop();
+  postgres?.close();
 }
 console.log(failed ? `${failed} failed` : "all passed");
 process.exit(failed ? 1 : 0);

@@ -69,9 +69,17 @@ export class AppClient {
     return { status: response.status, token: response.headers.get("set-auth-token"), body: await response.json().catch(() => null) };
   }
 
+  private readonly emails = new Map<string, string>();
   async signUp(name: string): Promise<string> {
-    const result = await this.auth("sign-up/email", { name, email: `${name.toLowerCase()}-${Date.now()}@example.test`, password: "correct horse battery" });
+    const email = `${name.toLowerCase()}-${Date.now()}@example.test`;
+    const result = await this.auth("sign-up/email", { name, email, password: "correct horse battery" });
     if (!result.token) throw new Error(`Sign-up failed: ${result.status} ${JSON.stringify(result.body)}`);
+    this.emails.set(name, email);
+    return result.token;
+  }
+  async signIn(name: string): Promise<string> {
+    const result = await this.auth("sign-in/email", { email: this.emails.get(name), password: "correct horse battery" });
+    if (!result.token) throw new Error(`Sign-in failed: ${result.status} ${JSON.stringify(result.body)}`);
     return result.token;
   }
 }
