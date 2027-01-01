@@ -71,7 +71,7 @@ impl SandboxProfile {
     }
 
     /// Hard memory ceiling, enforced by `memory.max`.
-    fn memory_max_bytes(self) -> Option<u64> {
+    pub fn memory_max_bytes(self) -> Option<u64> {
         match self {
             // 512 MiB: comfortably above any linter or parser on a real
             // repository, far below what a memory bomb needs to hurt the host.
@@ -109,6 +109,16 @@ impl SandboxProfile {
             SandboxProfile::Test => Some(4 * 1024 * 1024 * 1024),
             SandboxProfile::LanguageServer => Some(256 * 1024 * 1024),
         }
+    }
+
+    /// Thousandths of a core. All sandboxes together stay below
+    /// [`super::cpu::total_cores`], however many run.
+    fn cpu_millis(self) -> Option<u32> {
+        let total = (super::cpu::total_cores() * 1000.0) as u32;
+        Some(match self {
+            SandboxProfile::Test => total,
+            _ => total.min(2000),
+        })
     }
 
     /// Builds the concrete policy for one workspace root.
@@ -155,6 +165,7 @@ impl SandboxProfile {
             memory_max_bytes: self.memory_max_bytes(),
             max_processes: self.max_processes(),
             disk_max_bytes: self.disk_max_bytes(),
+            cpu_millis: self.cpu_millis(),
         }
     }
 }

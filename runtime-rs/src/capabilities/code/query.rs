@@ -38,13 +38,23 @@ const MAX_LINE_CHARS: usize = 300;
 /// How many of the best sections bring their helpers along, and with how much
 /// of their own score. Chosen on the `dev` tasks of `scripts/eval-context.ts`.
 const HELPED: usize = 6;
-const HELPER_SHARE: f64 = 0.55;
+const HELPER_SHARE: f64 = 0.65;
 /// Sections taken from the search by meaning.
 const NEAREST: usize = 200;
+/// The same for sections found by their words.
+const BY_WORDS: usize = 200;
 /// What the nearest section gets, when the best match by words gets 1. This and
 /// the weights in `context` were chosen on the tasks marked `dev` in
 /// scripts/agent-eval/retrieval-tasks.ts.
-const MEANING: f64 = 0.7;
+const MEANING: f64 = 1.1;
+/// A section without a name is a fragment: imports, or lines between functions.
+const NAMELESS: f64 = 0.5;
+/// Tokens a longer section is cut down to, so that more of them fit.
+const SECTION: usize = 220;
+/// Sections of one file, at most, or one large file would use up the budget.
+const PER_FILE: usize = 12;
+/// With less room than this nothing more is read: it would hardly say anything.
+const LEAST: usize = 40;
 const MAX_NAMED: usize = 25;
 const MAX_QUERY_CHARS: usize = 4_000;
 
@@ -1297,26 +1307,40 @@ impl Workspace<'_> {
             .collect::<Vec<_>>()
             .join(" OR ");
         if !expression.is_empty() {
-            let rows: Vec<Candidate> = self.index.read(|c| {
-                c.prepare_cached(
-                    "select f.path,b.hash,c.symbol,c.line,c.end_line,-bm25(chunk_text,3.0,1.0) s
-                     from chunk_text t join chunks c on c.id=t.rowid
-                     join files f on f.blob=c.blob join blobs b on b.id=c.blob
-                     where chunk_text match ?2 and f.root=?1 order by s desc limit 200",
-                )?
-                .query_map([&self.key, &expression], |r| {
-                    Ok(Candidate {
-                        path: r.get(0)?,
-                        hash: r.get(1)?,
-                        symbol: r.get(2)?,
-                        line: r.get(3)?,
-                        end_line: r.get(4)?,
-                        score: r.get(5)?,
-                        reasons: BTreeSet::from(["text"]),
-                    })
-                })?
-                .collect()
-            })?;
+            // Ranks first and looks up files afterwards, in this order (`cross
+            // join`): SQLite's planner can choose one that takes minutes.
+            let ranked = |first: i64| {
+                self.index.read(|c| {
+                    c.prepare_cached(
+                        "with best as materialized (select rowid id,bm25(chunk_text,3.0,1.0) s
+                           from chunk_text where chunk_text match ?2 order by s limit ?3)
+                         select f.path,b.hash,c.symbol,c.line,c.end_line,-t.s
+                         from best t cross join chunks c on c.id=t.id
+                         cross join files f on f.blob=c.blob cross join blobs b on b.id=c.blob
+                         where f.root=?1 order by t.s limit ?4",
+                    )?
+                    .query_map(
+                        rusqlite::params![self.key, expression, first, BY_WORDS as i64],
+                        |r| {
+                            Ok(Candidate {
+                                path: r.get(0)?,
+                                hash: r.get(1)?,
+                                symbol: r.get(2)?,
+                                line: r.get(3)?,
+                                end_line: r.get(4)?,
+                                score: r.get(5)?,
+                                reasons: BTreeSet::from(["text"]),
+                            })
+                        },
+                    )?
+                    .collect::<rusqlite::Result<Vec<Candidate>>>()
+                })
+            };
+            let mut rows = ranked(5 * BY_WORDS as i64)?;
+            if rows.len() < BY_WORDS {
+                // Few matches, or the best are in other workspaces: all of them.
+                rows = ranked(-1)?;
+            }
             let best = rows.first().map_or(1.0, |c| c.score).max(f64::MIN_POSITIVE);
             for mut candidate in rows {
                 candidate.score /= best;
@@ -1407,6 +1431,9 @@ impl Workspace<'_> {
             if is_test(&candidate.path) && !about_tests {
                 candidate.score *= 0.3;
             }
+            if candidate.symbol.is_none() {
+                candidate.score *= NAMELESS;
+            }
             if matches!(Lang::of(&candidate.path), Lang::Text) && !about_docs {
                 candidate.score *= 0.35;
             }
@@ -1440,7 +1467,6 @@ impl Workspace<'_> {
                 order.push(c.path.clone());
             }
             let ranges = taken.entry(c.path.clone()).or_default();
-            // Variety: one large file must not use up the whole budget.
             if ranges.iter().any(|(a, b)| c.line <= *b && *a <= c.end_line)
                 || copies.contains(&(c.hash.clone(), c.line))
             {
@@ -1453,7 +1479,11 @@ impl Workspace<'_> {
                     }
                 }
             };
-            if ranges.len() >= (budget as usize / 1_000).max(6) {
+            if ranges.len() >= PER_FILE {
+                left_out();
+                continue;
+            }
+            if used + LEAST > budget as usize {
                 left_out();
                 continue;
             }
@@ -1471,6 +1501,19 @@ impl Workspace<'_> {
                 .skip(c.line as usize - 1)
                 .take((c.end_line - c.line + 1) as usize)
                 .collect();
+            let inner: Vec<u32> = if tokens(&text) <= SECTION {
+                Vec::new()
+            } else {
+                self.index.read(|db| {
+                    db.prepare_cached(
+                        "select distinct s.line from symbols s join files f on f.blob=s.blob
+                         where f.root=?1 and f.path=?2 and s.line between ?3 and ?4 order by s.line",
+                    )?
+                    .query_map(rusqlite::params![self.key, c.path, c.line, c.end_line], |r| r.get(0))?
+                    .collect()
+                })?
+            };
+            let (text, shown) = shorten(&text, c.line, &inner, &terms);
             let tokens = tokens(&text);
             if used + tokens > budget as usize {
                 left_out();
@@ -1491,7 +1534,7 @@ impl Workspace<'_> {
             out.push(json!({
                 "path": c.path, "symbol": c.symbol, "line": c.line, "endLine": c.end_line,
                 "score": (c.score * 1000.0).round() / 1000.0, "reasons": c.reasons,
-                "tokens": tokens, "text": text,
+                "tokens": tokens, "text": text, "shown": shown,
             }));
         }
         taken.retain(|_, ranges| !ranges.is_empty());
@@ -1536,35 +1579,74 @@ impl Workspace<'_> {
             // repository is some tens of megabytes, and nothing has to be kept
             // in step with the files.
             let mut near: Vec<(i32, String, i64, usize)> = Vec::new();
-            let mut scan = c.prepare_cached(
-                "select f.path,f.blob,v.data from files f join vectors v on v.blob=f.blob where f.root=?1",
-            )?;
-            let mut rows = scan.query([&self.key])?;
+            let order = |a: &(i32, String, i64, usize), b: &(i32, String, i64, usize)| {
+                b.0.cmp(&a.0).then_with(|| (&a.1, a.3).cmp(&(&b.1, b.3)))
+            };
+            // Nothing below this can still be among the nearest.
+            let mut enough = i32::MIN;
+            // File by file, so that the vectors of a file left out are not read.
+            let mut files = c.prepare_cached("select path,blob from files where root=?1")?;
+            let mut vectors = c.prepare_cached("select data from vectors where blob=?1")?;
+            let mut rows = files.query([&self.key])?;
             while let Some(row) = rows.next()? {
                 let path = row.get_ref(0)?.as_str()?;
-                if (is_test(path) && !tests) || (is_example(path) && !examples) || (matches!(Lang::of(path), Lang::Text) && !docs) {
+                if (is_test(path) && !tests)
+                    || (is_example(path) && !examples)
+                    || (matches!(Lang::of(path), Lang::Text) && !docs)
+                {
                     continue;
                 }
-                let blob = row.get(1)?;
-                for (n, vector) in row.get_ref(2)?.as_blob()?.chunks_exact(wanted.len()).enumerate() {
+                let blob: i64 = row.get(1)?;
+                let mut stored = vectors.query([blob])?;
+                let Some(row) = stored.next()? else {
+                    continue;
+                };
+                for (n, vector) in row
+                    .get_ref(0)?
+                    .as_blob()?
+                    .chunks_exact(wanted.len())
+                    .enumerate()
+                {
                     let score = similarity(&wanted, vector);
-                    near.push((score, path.to_string(), blob, n));
+                    if score >= enough {
+                        near.push((score, path.to_string(), blob, n));
+                    }
+                }
+                if near.len() >= 4 * NEAREST {
+                    near.sort_unstable_by(order);
+                    near.truncate(NEAREST);
+                    enough = near[NEAREST - 1].0;
                 }
             }
-            near.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| (&a.1, a.3).cmp(&(&b.1, b.3))));
+            near.sort_unstable_by(order);
             near.truncate(NEAREST);
-            let (best, last) = (near.first().map_or(0, |n| n.0), near.last().map_or(0, |n| n.0));
+            let (best, last) = (
+                near.first().map_or(0, |n| n.0),
+                near.last().map_or(0, |n| n.0),
+            );
             let mut section = c.prepare_cached(
                 "select b.hash,c.symbol,c.line,c.end_line from chunks c join blobs b on b.id=c.blob
                  where c.blob=?1 order by c.id limit 1 offset ?2",
             )?;
-            near.into_iter().map(|(score, path, blob, n)| {
-                let candidate = section.query_row(rusqlite::params![blob, n as i64], |r| Ok(Candidate {
-                    path, hash: r.get(0)?, symbol: r.get(1)?, line: r.get(2)?, end_line: r.get(3)?,
-                    score: 0.0, reasons: BTreeSet::new(),
-                }))?;
-                Ok((f64::from(score - last) / f64::from((best - last).max(1)), candidate))
-            }).collect()
+            near.into_iter()
+                .map(|(score, path, blob, n)| {
+                    let candidate = section.query_row(rusqlite::params![blob, n as i64], |r| {
+                        Ok(Candidate {
+                            path,
+                            hash: r.get(0)?,
+                            symbol: r.get(1)?,
+                            line: r.get(2)?,
+                            end_line: r.get(3)?,
+                            score: 0.0,
+                            reasons: BTreeSet::new(),
+                        })
+                    })?;
+                    Ok((
+                        f64::from(score - last) / f64::from((best - last).max(1)),
+                        candidate,
+                    ))
+                })
+                .collect()
         })
     }
 
@@ -1656,6 +1738,74 @@ impl Workspace<'_> {
     }
 }
 
+/// A long section, cut down to its beginning and the lines that speak of the
+/// query, with what was left out marked. Returns also which lines it shows, or
+/// none if it shows them all.
+fn shorten(text: &str, first: u32, inner: &[u32], terms: &[String]) -> (String, Vec<(u32, u32)>) {
+    if tokens(text) <= SECTION {
+        return (text.to_string(), Vec::new());
+    }
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    // The first line of code: a long comment may come before it.
+    let code = lines
+        .iter()
+        .position(|l| !l.trim().is_empty() && !l.trim_start().starts_with(['*', '/', '#', '@']))
+        .unwrap_or(0);
+    let mut keep = vec![false; lines.len()];
+    let mut left = (SECTION * 4) as isize;
+    let mut take = |keep: &mut Vec<bool>, n: usize| {
+        if n < lines.len() && !keep[n] && left > 0 {
+            keep[n] = true;
+            left -= lines[n].len() as isize;
+        }
+    };
+    for n in code..code + 4 {
+        take(&mut keep, n);
+    }
+    for line in inner {
+        take(&mut keep, (line - first) as usize);
+    }
+    let mut best: Vec<(usize, usize)> = lines
+        .iter()
+        .enumerate()
+        .map(|(n, line)| {
+            let words = words(line);
+            let here: HashSet<&str> = words.split_whitespace().collect();
+            (
+                terms.iter().filter(|t| here.contains(t.as_str())).count(),
+                n,
+            )
+        })
+        .collect();
+    best.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    for (_, n) in best {
+        for near in n.saturating_sub(1)..=n + 1 {
+            take(&mut keep, near);
+        }
+    }
+    let mut out = String::new();
+    let mut shown: Vec<(u32, u32)> = Vec::new();
+    let mut n = 0;
+    while n < lines.len() {
+        let from = n;
+        while n < lines.len() && keep[n] == keep[from] {
+            n += 1;
+        }
+        let (a, b) = (first + from as u32, first + n as u32 - 1);
+        // A gap of a line or two costs as much to mark as to show.
+        if keep[from] || n - from <= 2 {
+            out.extend(lines[from..n].iter().copied());
+            match shown.last_mut() {
+                Some(last) if last.1 + 1 == a => last.1 = b,
+                _ => shown.push((a, b)),
+            }
+        } else {
+            out.push_str(&format!("… lines {a}-{b} …\n"));
+        }
+    }
+    (out, shown)
+}
+
 /// shortcut: 4 bytes per token is a rough estimate for code, use a real
 /// tokenizer if budgets must be exact for one model.
 fn tokens(text: &str) -> usize {
@@ -1726,4 +1876,51 @@ fn names_in(query: &str) -> Vec<String> {
         .take(40)
         .map(str::to_string)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_section_keeps_its_signature_its_inner_definitions_and_what_was_asked_for() {
+        let filler = |n: usize| format!("    let value_{n} = compute({n}) + compute({n});\n");
+        let mut lines: Vec<String> = vec![
+            "/// Says what it does.\n".into(),
+            "pub fn long() {\n".into(),
+        ];
+        lines.extend((0..80).map(filler));
+        lines[40] = "    retry_after(delay);\n".into();
+        lines[60] = "    fn inner() {}\n".into();
+        let text: String = lines.concat();
+        let (short, shown) = shorten(&text, 100, &[160], &["retry".to_string()]);
+        for part in ["pub fn long() {", "retry_after(delay);", "fn inner() {}"] {
+            assert!(short.contains(part), "{part} is missing in {short}");
+        }
+        assert!(tokens(&short) < SECTION + 60, "{}", tokens(&short));
+        // Every line is either shown or within a gap that is marked, in order.
+        let mut next = 100;
+        for line in short.lines() {
+            if let Some(gap) = line
+                .strip_prefix("… lines ")
+                .and_then(|l| l.strip_suffix(" …"))
+            {
+                let (a, b) = gap.split_once('-').unwrap();
+                assert_eq!(a.parse::<u32>().unwrap(), next);
+                next = b.parse::<u32>().unwrap() + 1;
+            } else {
+                assert!(
+                    shown.iter().any(|(a, b)| (*a..=*b).contains(&next)),
+                    "{next}"
+                );
+                assert_eq!(format!("{line}\n"), lines[next as usize - 100]);
+                next += 1;
+            }
+        }
+        assert_eq!(next as usize, 100 + lines.len());
+        assert_eq!(
+            shorten("short\n", 1, &[], &[]),
+            ("short\n".to_string(), Vec::new())
+        );
+    }
 }

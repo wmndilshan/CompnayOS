@@ -18,6 +18,8 @@ apart, and each has its own place in the code:
 - Provider keys are read when a model is called. They reach neither prompts nor sandboxes; known secret formats and this server's own secrets are removed from tool results.
 - File content, tool output and messages from other agents reach a model marked as data. That lowers the risk of a model following them; what stops the harm is that every effect still passes the checks above.
 - Audit events record actions, never secret values.
+- Approving a patch, putting it on a local branch, publishing it and merging it are four decisions, each by a person with the right to it and each bound to the exact commit. No tool of an agent reaches any of them.
+- The GitHub token is a stored credential. It is opened in the control plane for one request at a time and goes to the configured API address only; the worker and the sandboxes never have it. Give it one repository, with contents and pull requests to write and checks and commit statuses to read.
 
 `scripts/verify-trust-boundary.ts` attacks a running server over HTTP: no session, foreign organization, too small a role, a named foreign actor, a second decision on an approval, a call to the worker without its token.
 
@@ -40,5 +42,6 @@ With `DATABASE_URL` and no key, credentials do not work: nothing is stored or op
 ## Known limits
 
 - The credential key guards against a leaked database or backup, not against someone who controls the server process or reads the key.
+- Whoever may govern a repository decides where its work is published, and so who outside can read it.
 - An authority policy can be replaced but not deleted.
 - Sessions survive a restart only with a fixed `BETTER_AUTH_SECRET`.

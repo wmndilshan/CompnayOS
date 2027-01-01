@@ -1,9 +1,9 @@
 import { useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Alert, Box, Button, ColumnLayout, Container, ExpandableSection, FormField, Header, Input, KeyValuePairs, SpaceBetween, StatusIndicator, Table, Textarea } from "@cloudscape-design/components";
+import { Alert, Box, Button, Checkbox, ColumnLayout, Container, ExpandableSection, FormField, Header, Input, KeyValuePairs, SpaceBetween, StatusIndicator, Table, Textarea } from "@cloudscape-design/components";
 import type { AgentRun } from "@/lib/os/domain/runtime-types";
-import { getPatch, getRunWork, postDeliverPatch, postPatchDecision, postResumeAgentRun, postRunMessage } from "@/lib/os/fns";
+import { getPatch, getPublicationStatus, getRunWork, postDeliverPatch, postMergePatch, postPatchDecision, postPublishPatch, postResumeAgentRun, postRunMessage } from "@/lib/os/fns";
 
 /** What an autonomous run is doing, and the ways to steer it. */
 
@@ -141,7 +141,7 @@ function Changes({ runId, patches }: { runId: string; patches: Work["patches"] }
   return (
     <Container
       header={
-        <Header variant="h2" description={`${newest.files.length} files, ${newest.status}, sha256 ${newest.patchSha256.slice(0, 12)}. Nothing is merged or pushed.`} actions={<Button iconName="download" disabled={!patch.data} onClick={save}>Download patch</Button>}>
+        <Header variant="h2" description={`${newest.files.length} files, ${newest.status}, sha256 ${newest.patchSha256.slice(0, 12)}. Nothing leaves this machine unless a person publishes it.`} actions={<Button iconName="download" disabled={!patch.data} onClick={save}>Download patch</Button>}>
           Changes
         </Header>
       }
@@ -161,7 +161,8 @@ function Changes({ runId, patches }: { runId: string; patches: Work["patches"] }
           <SpaceBetween size="xs">
             <StatusIndicator type="success">Commit {delivery.commit!.slice(0, 12)} on the local branch {delivery.branch}</StatusIndicator>
             {delivery.staleHead ? <StatusIndicator type="warning">{delivery.conflict ? `The repository has moved on and the change no longer fits: ${delivery.conflict}` : "The repository has moved on. The change still fits, but the checks ran on the older state."}</StatusIndicator> : null}
-            <ExpandableSection headerText="Text for a pull request"><Box variant="pre">{`${delivery.title}\n\n${delivery.body}`}</Box></ExpandableSection>
+            <ExpandableSection headerText="Text of the pull request"><Box variant="pre">{`${delivery.title}\n\n${delivery.body}`}</Box></ExpandableSection>
+            <Publishing patchId={newest.id} commit={delivery.commit!} approved={newest.status === "APPROVED"} publication={patch.data!.publication} workflows={newest.files.some((f) => /^\.github\/(workflows|actions)\//i.test(f.path))} />
           </SpaceBetween>
         ) : null}
         {open ? (
@@ -179,10 +180,51 @@ function Changes({ runId, patches }: { runId: string; patches: Work["patches"] }
   );
 }
 
+type PublicationView = Awaited<ReturnType<typeof getPatch>>["publication"];
+
+/** Publishing and merging are decisions of their own, after the approval. */
+function Publishing({ patchId, commit, approved, publication, workflows }: { patchId: string; commit: string; approved: boolean; publication: PublicationView; workflows: boolean }) {
+  const qc = useQueryClient();
+  const [accepted, setAccepted] = useState<string[]>([]);
+  const [automation, setAutomation] = useState(false);
+  const opened = publication?.number != null;
+  const status = useQuery({ queryKey: ["publication", patchId], queryFn: () => getPublicationStatus({ data: { id: patchId } }), enabled: approved && opened && publication.state !== "MERGED", refetchInterval: 30_000 });
+  const refresh = async () => {
+    await qc.invalidateQueries({ queryKey: ["patch", patchId] });
+    await qc.invalidateQueries({ queryKey: ["publication", patchId] });
+  };
+  const publish = useMutation({ mutationFn: () => postPublishPatch({ data: { patchId, commit, automation } }), onSettled: refresh });
+  const merge = useMutation({ mutationFn: () => postMergePatch({ data: { patchId, accept: accepted } }), onSettled: refresh });
+  const now = status.data?.publication ?? publication;
+  const error = publish.error ?? merge.error ?? status.error;
+  const warnings = status.data?.warnings ?? [];
+  return (
+    <SpaceBetween size="xs">
+      {now?.url ? (
+        <Box>
+          <a href={now.url} target="_blank" rel="noreferrer">{now.remote} pull request {now.number}</a> into {now.baseBranch}: {now.state.toLowerCase()}{now.mergeCommit ? ` as ${now.mergeCommit.slice(0, 12)}` : ""}
+        </Box>
+      ) : null}
+      {status.data?.checks.map((c, i) => <StatusIndicator key={i} type={c.state === "passed" ? "success" : c.state === "failed" ? "error" : "in-progress"}>{c.name}</StatusIndicator>)}
+      {status.data?.blockers.map((b) => <StatusIndicator key={b} type="stopped">{b}</StatusIndicator>)}
+      {warnings.map((w) => <Checkbox key={w} checked={accepted.includes(w)} onChange={(e) => setAccepted(e.detail.checked ? [...accepted, w] : accepted.filter((a) => a !== w))}>{w} Merge in spite of this.</Checkbox>)}
+      {approved && !opened ? (
+        <>
+          {workflows ? <Checkbox checked={automation} onChange={(e) => setAutomation(e.detail.checked)}>This changes workflows, which can run with the repository's secrets as soon as it is published. I have read them.</Checkbox> : null}
+          <Button disabled={workflows && !automation} loading={publish.isPending} onClick={() => publish.mutate()}>{publication ? "Go on publishing" : "Publish and open a pull request"}</Button>
+        </>
+      ) : null}
+      {status.data && now?.state !== "MERGED" && now?.state !== "CLOSED" ? <Button disabled={status.data.blockers.length > 0 || warnings.some((w) => !accepted.includes(w))} loading={merge.isPending} onClick={() => merge.mutate()}>Merge the pull request</Button> : null}
+      {error ?? publication?.problem ? <Box color="text-status-error">{(error as Error | null)?.message ?? publication?.problem}</Box> : null}
+    </SpaceBetween>
+  );
+}
+
 function Conversation({ work }: { work: Work }) {
   return (
     <ExpandableSection variant="container" headerText="Conversation" headerCounter={`(${work.conversation.length})`}>
       <SpaceBetween size="s">
+        {work.session.forgotten ? <Box color="text-body-secondary">The conversation was deleted after the time set by the operator. Results, changes, decisions and costs are kept.</Box> : null}
         {work.conversation.map((m) => (
           <div key={m.seq}>
             {m.role === "tool" ? (

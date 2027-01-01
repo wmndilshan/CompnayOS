@@ -6,6 +6,10 @@
 //! the same request always names the same commit: repeating it after an unknown
 //! outcome finds the branch already there. Who approved it is the control
 //! plane's business.
+//!
+//! `git.branch.read` gives such a commit back in parts, so that the control
+//! plane can build the same one at a code host. The worker itself has no
+//! network and no credentials.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -45,15 +49,16 @@ impl BranchCreate {
     }
 }
 
+fn is_word(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 100
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn check(input: &BranchCreateInput) -> Result<(), CapabilityError> {
     let refuse = |why: &str| Err(CapabilityError::invalid_input(why.to_string()));
-    let word = |s: &str| {
-        !s.is_empty()
-            && s.len() <= 100
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    };
-    if !input.branch.strip_prefix(PREFIX).is_some_and(word) {
+    if !input.branch.strip_prefix(PREFIX).is_some_and(is_word) {
         return refuse("a branch is named companyos/ and letters, digits, - or _");
     }
     if !matches!(input.base_commit.len(), 40 | 64)
@@ -61,7 +66,7 @@ fn check(input: &BranchCreateInput) -> Result<(), CapabilityError> {
     {
         return refuse("baseCommit must be a full commit id");
     }
-    if !word(&input.author_id)
+    if !is_word(&input.author_id)
         || input.author.trim().is_empty()
         || input.author.len() > 200
         || input
@@ -257,6 +262,116 @@ impl Capability for BranchCreate {
     }
 }
 
+/// What one published commit may hold. The answer travels in one message.
+const MAX_READ_FILES: usize = 200;
+const MAX_READ_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct BranchReadInput {
+    branch: String,
+    /// The commit that was approved. A branch that has moved is refused.
+    commit: String,
+}
+
+pub struct BranchRead {
+    runner: Arc<GitRunner>,
+}
+
+impl BranchRead {
+    pub fn new(runner: Arc<GitRunner>) -> Self {
+        Self { runner }
+    }
+}
+
+#[tonic::async_trait]
+impl Capability for BranchRead {
+    fn descriptor(&self) -> CapabilityDescriptor {
+        CapabilityDescriptor {
+            id: "git.branch.read",
+            version: 1,
+            execution_class: IdempotencyClass::Pure,
+            description: "Reads the one commit of a branch this runtime made",
+            test_seam: false,
+        }
+    }
+
+    async fn execute(&self, ctx: &CapabilityContext, input: serde_json::Value) -> CapabilityResult {
+        let input: BranchReadInput = serde_json::from_value(input).map_err(|e| {
+            CapabilityError::invalid_input(format!("invalid git.branch.read payload: {e}"))
+        })?;
+        let refuse = |why: String| Err(CapabilityError::invalid_input(why));
+        if !input.branch.strip_prefix(PREFIX).is_some_and(is_word) {
+            return refuse("only companyos/ branches can be read".into());
+        }
+        let root = ctx.workspaces.resolve_root(&ctx.workspace_id)?;
+        let git = |command, args: Vec<String>| {
+            let root = root.clone();
+            async move { self.runner.run(ctx, command, &root, &args).await }
+        };
+        let tip = git(
+            GitCommand::RevParse,
+            vec!["--verify".into(), format!("refs/heads/{}", input.branch)],
+        )
+        .await?;
+        let commit = tip.stdout.trim().to_string();
+        if commit != input.commit {
+            return refuse(format!(
+                "the branch holds {commit}, not the approved commit"
+            ));
+        }
+        let raw = git(GitCommand::CatFile, vec!["commit".into(), commit.clone()])
+            .await?
+            .stdout;
+        let header = |name: &str| {
+            raw.lines()
+                .take_while(|l| !l.is_empty())
+                .find_map(|l| l.strip_prefix(name))
+                .map(str::to_string)
+        };
+        let (Some(tree), Some(parent)) = (header("tree "), header("parent ")) else {
+            return refuse("the commit has no parent".into());
+        };
+        let listed = git(GitCommand::DiffTree, vec![parent.clone(), commit.clone()])
+            .await?
+            .stdout;
+        let mut parts = listed.split('\0');
+        let mut files = Vec::new();
+        let mut bytes = 0;
+        while let (Some(entry), Some(path)) = (parts.next(), parts.next()) {
+            // ":100644 100755 <old> <new> M"
+            let field: Vec<&str> = entry.trim_start_matches(':').split(' ').collect();
+            let [_, mode, _, blob, status] = field[..] else {
+                return refuse("git listed something unreadable".into());
+            };
+            if files.len() == MAX_READ_FILES {
+                return refuse(format!(
+                    "the commit changes more than {MAX_READ_FILES} files"
+                ));
+            }
+            if status == "D" {
+                files.push(serde_json::json!({ "path": path, "deleted": true }));
+                continue;
+            }
+            if !matches!(mode, "100644" | "100755") {
+                return refuse(format!("{path} is a link or a submodule"));
+            }
+            let content = git(GitCommand::CatFile, vec!["blob".into(), blob.into()]).await?;
+            bytes += content.stdout.len();
+            if content.stdout_truncated || bytes > MAX_READ_BYTES {
+                return refuse(format!("the changed files exceed {MAX_READ_BYTES} bytes"));
+            }
+            // Bytes that are not text were replaced here. The commit built from
+            // them gets another id, which the control plane refuses.
+            files
+                .push(serde_json::json!({ "path": path, "mode": mode, "content": content.stdout }));
+        }
+        Ok(
+            serde_json::json!({ "commit": commit, "tree": tree, "parent": parent, "raw": raw, "files": files }),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::runner::test_support::{git_policy, git_setup, head_commit, init_repo};
@@ -317,6 +432,32 @@ mod tests {
             (&again["commit"], &again["created"]),
             (&first["commit"], &serde_json::json!(false))
         );
+
+        // It can be read back whole, and only while it holds that commit.
+        let reader = BranchRead::new(Arc::new(GitRunner::new(Arc::new(git_policy()))));
+        let ask =
+            |branch: &str, commit: &str| serde_json::json!({ "branch": branch, "commit": commit });
+        let commit = first["commit"].as_str().unwrap();
+        let read = reader
+            .execute(&ctx, ask("companyos/greet", commit))
+            .await
+            .unwrap();
+        assert_eq!(read["parent"], base.as_str());
+        assert_eq!(
+            read["files"],
+            serde_json::json!([{ "path": "new.txt", "mode": "100644", "content": "hello\n" }])
+        );
+        assert!(read["raw"]
+            .as_str()
+            .unwrap()
+            .ends_with("\n\nAdd a greeting\n"));
+        for (branch, commit) in [
+            ("companyos/greet", base.as_str()),
+            ("main", commit),
+            ("companyos/../main", commit),
+        ] {
+            assert!(reader.execute(&ctx, ask(branch, commit)).await.is_err());
+        }
 
         // Another patch cannot take over the branch.
         let other = PATCH.replace("+hello", "+goodbye");

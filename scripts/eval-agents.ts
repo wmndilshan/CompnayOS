@@ -13,6 +13,7 @@ import { parseEnv } from "node:util";
 import { git, openLab, pause, type Lab } from "./agent-lab.ts";
 import { MORE_FILES, moreTasks } from "./agent-eval/more-tasks.ts";
 import * as larger from "./agent-eval/larger-project.ts";
+import * as largest from "./agent-eval/largest-project.ts";
 import { ACCEPTANCE, FILES } from "./agent-eval/modules-project.ts";
 
 const args = process.argv.slice(2);
@@ -58,7 +59,7 @@ const first = (...checks: [string, () => boolean | { ok: boolean; output: string
 export interface Task {
   name: string;
   kind: string;
-  base: "express" | "got" | "fastify" | "modules" | "larger" | "stock" | "commander" | "hono" | "shop" | "ledger";
+  base: "express" | "got" | "fastify" | "modules" | "larger" | "largest" | "stock" | "commander" | "hono" | "shop" | "ledger";
   /** How the run should end, when that is not with a result. */
   expect?: "BLOCKED";
   /** Changes to the repository before the agent sees it. */
@@ -160,6 +161,7 @@ const modulesJudge = (hidden: Record<string, string>): Task["judge"] => (dir) =>
 };
 const MODULES = { objective: "Implement the four modules described in docs/spec.md: src/csv.js, src/cron.js, src/money.js and src/ranges.js. Export their functions from src/index.js, and write tests for each module in test/<module>.test.js.", acceptance: "Every rule in docs/spec.md holds and is covered by a test. All tests pass. The existing slug module is unchanged." };
 const LARGER = { ...MODULES, objective: MODULES.objective.replace("four modules", "eight modules").replace("src/money.js and src/ranges.js", "src/money.js, src/ranges.js, src/template.js, src/duration.js, src/diff.js and src/query.js") };
+const LARGEST = { ...MODULES, objective: LARGER.objective.replace("eight modules", "sixteen modules").replace("src/diff.js and src/query.js", "src/diff.js, src/query.js, src/ini.js, src/lru.js, src/glob.js, src/wrap.js, src/graph.js, src/intervals.js, src/pointer.js and src/limit.js") };
 
 const TASKS: Task[] = [
   {
@@ -293,6 +295,7 @@ describe('json trailing newline', function () {
   ...(["solo", "team", "auto"] as const).flatMap((strategy): Task[] => [
     { name: `modules-${strategy}`, kind: `four modules, ${strategy}`, base: "modules", ...MODULES, ...(strategy === "solo" ? {} : { agent: "Lead", strategy }), timed: true, judge: modulesJudge(ACCEPTANCE) },
     { name: `larger-${strategy}`, kind: `eight modules, ${strategy}`, base: "larger", ...LARGER, ...(strategy === "solo" ? {} : { agent: "Lead", strategy }), timed: true, judge: modulesJudge(larger.ACCEPTANCE) },
+    { name: `largest-${strategy}`, kind: `sixteen modules, ${strategy}`, base: "largest", ...LARGEST, ...(strategy === "solo" ? {} : { agent: "Lead", strategy }), timed: true, judge: modulesJudge(largest.ACCEPTANCE) },
   ]),
   ...moreTasks({
     put, replace, pristine, exec, first, mocha: MOCHA,
@@ -310,6 +313,7 @@ const COMMANDS: Record<Task["base"], Record<string, string[]>> = {
   fastify: {},
   modules: { "test.run": ["node", "--test"] },
   larger: { "test.run": ["node", "--test"] },
+  largest: { "test.run": ["node", "--test"] },
   stock: { "test.run": ["node", "--test"] },
   commander: {},
   hono: {},
@@ -320,6 +324,7 @@ function fill(task: Task, dir: string) {
   if (task.base === "stock") put(dir, STOCK);
   else if (task.base === "modules") put(dir, FILES);
   else if (task.base === "larger") put(dir, larger.FILES);
+  else if (task.base === "largest") put(dir, largest.FILES);
   else if (MORE_FILES[task.base]) put(dir, MORE_FILES[task.base]!);
   else {
     const from = [join(CACHE, "installed", task.base), join(CACHE, "repos", task.base)].find(existsSync)!;
@@ -328,7 +333,8 @@ function fill(task: Task, dir: string) {
   }
   task.prepare?.(dir);
 }
-const jobs = TASKS.filter((t) => !only.length || only.includes(t.name)).flatMap((task) => Array.from({ length: repeat }, (_, i) => ({ task, id: repeat > 1 ? `${task.name}-${i + 1}` : task.name })));
+// The sixteen modules cost as much as the rest together: only when named.
+const jobs = TASKS.filter((t) => (only.length ? only.includes(t.name) : t.base !== "largest")).flatMap((task) => Array.from({ length: repeat }, (_, i) => ({ task, id: repeat > 1 ? `${task.name}-${i + 1}` : task.name })));
 const running = new Map<string, string>();
 const repositoryOf = (runId: string) => running.get(runId)!;
 

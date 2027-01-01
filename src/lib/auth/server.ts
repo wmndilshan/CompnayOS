@@ -141,8 +141,11 @@ const grokUserInfoUrl = `${issuerBase}/api/auth/oauth2/userinfo`;
 // SAME DB as app data, including email/password users. Both use the Better Auth
 // schema from `migrations/auth/0001_auth.sql`, copied into `migrations/` when
 // the app turns sign-in on.
-const database = databaseUrl
-  ? new Pool({ connectionString: databaseUrl })
+const pool = databaseUrl ? new Pool({ connectionString: databaseUrl }) : null;
+// As in lib/db.ts: a database that restarts must not end this process.
+pool?.on("error", (error) => console.error(`[auth] a connection was lost: ${error.message}`));
+const database = pool
+  ? pool
   : { dialect: pgliteDialect(() => getPglite()), type: "postgres" as const };
 
 /** Session token cookie name — also read by the live-preview popup completion page. */

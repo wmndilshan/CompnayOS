@@ -7,6 +7,7 @@ import { createServer } from "node:http";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { AppClient, startApp } from "./app-client.ts";
+import { openPostgres, pgBin, type TestPostgres } from "./test-postgres.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const SETUP = "agent-lab-setup-code-012345";
@@ -34,6 +35,10 @@ export interface Lab {
   restartApp(signal: NodeJS.Signals, whileDown?: () => Promise<void>): Promise<void>;
   worker: { stop(signal: NodeJS.Signals): Promise<void>; start(): Promise<void> };
   close(): Promise<void>;
+  /** What the application is started with, also the next time. */
+  env: Record<string, string>;
+  /** With COMPANYOS_TEST_PG_BIN the application runs on a real server. */
+  postgres: TestPostgres | null;
 }
 
 export async function openLab(input: { port: number; env: Record<string, string>; repositories: Record<string, LabRepository>; agents: { name: string; role: string; manager?: string; level?: number }[]; dir?: string }): Promise<Lab> {
@@ -87,10 +92,11 @@ export async function openLab(input: { port: number; env: Record<string, string>
   };
   await worker.start();
 
-  const env = { COMPANYOS_SETUP_CODE: SETUP, BETTER_AUTH_SECRET: randomBytes(32).toString("hex"), COMPANYOS_DATA_DIR: join(dir, "db"), EXECUTION_RUNTIME: "rust-grpc", EXECUTION_RUNTIME_ADDRESS: workerAddress, ...input.env };
+  const postgres = pgBin ? openPostgres() : null;
+  const env: Record<string, string> = { ...(postgres ? { DATABASE_URL: postgres.create("lab") } : {}), COMPANYOS_SETUP_CODE: SETUP, BETTER_AUTH_SECRET: randomBytes(32).toString("hex"), COMPANYOS_DATA_DIR: join(dir, "db"), EXECUTION_RUNTIME: "rust-grpc", EXECUTION_RUNTIME_ADDRESS: workerAddress, ...input.env };
   let server = await startApp(input.port, env, join(dir, "app.log"));
   const app = await AppClient.connect(server.base);
-  const owner = await app.signUp("Owner");
+  let owner = await app.signUp("Owner");
   const must = (name: string, data?: unknown) => app.must(name, data, owner);
   const organization = await must("postOrganization", { name: "Lab", slug: "lab", setupCode: SETUP });
   const company = await must("postCompany", { organizationId: organization.id, name: "Lab Co", slug: "lab-co", mission: "Ship small, correct changes." });
@@ -103,7 +109,13 @@ export async function openLab(input: { port: number; env: Record<string, string>
   }
 
   return {
-    dir, app, owner, companyId: company.id, agents, repositories, must, worker,
+    dir, app, companyId: company.id, agents, repositories, must, worker,
+    get owner() {
+      return owner;
+    },
+    set owner(token) {
+      owner = token;
+    },
     async waitFor(runId, done, seconds = 60) {
       let run: any;
       for (const end = Date.now() + seconds * 1000; Date.now() < end; await pause(250)) {
@@ -124,7 +136,10 @@ export async function openLab(input: { port: number; env: Record<string, string>
     async close() {
       await server.stop();
       await worker.stop("SIGTERM");
+      postgres?.close();
     },
+    env,
+    postgres,
   };
 }
 

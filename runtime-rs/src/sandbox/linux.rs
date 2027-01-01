@@ -52,6 +52,8 @@ use std::sync::Arc;
 
 use tokio::process::Command;
 
+use super::calls;
+use super::cpu::CpuLimit;
 use super::detect;
 use super::landlock;
 use super::network;
@@ -66,6 +68,8 @@ use super::types::{SandboxCapabilities, SandboxError, SandboxPolicy};
 /// which is what makes teardown automatic on every path including a panic.
 pub struct PreparedSandbox {
     ruleset: landlock::Ruleset,
+    /// Before the group, so that it lets go before the group is removed.
+    cpu: Option<CpuLimit>,
     cgroup: Option<SandboxCgroup>,
     /// NUL-terminated `cgroup.procs` path, pre-formatted because the hook may
     /// not allocate.
@@ -174,6 +178,23 @@ impl PreparedSandbox {
         Some(PathBuf::from(std::ffi::OsStr::from_bytes(path)))
     }
 
+    /// Where the kernel counts what this sandbox uses.
+    pub fn accounts(&self) -> Option<PathBuf> {
+        self.cgroup.as_ref().map(|c| c.path().to_path_buf())
+    }
+
+    /// Stops everything inside until it is called with `false`.
+    pub fn hold(&self, still: bool) {
+        if let Some(cpu) = &self.cpu {
+            cpu.hold(still);
+        }
+    }
+
+    /// The most memory it has held, and the processor time it has used so far.
+    pub fn used(&self) -> (u64, f64) {
+        self.cgroup.as_ref().map_or((0, 0.0), |c| c.used())
+    }
+
     pub fn kill_all(&self) {
         if let Some(cgroup) = &self.cgroup {
             cgroup.kill_all();
@@ -223,6 +244,9 @@ impl PreparedSandbox {
                         return Err(io::Error::last_os_error());
                     }
                 }
+                //    The people at this machine come first. For a limit there is
+                //    the processor share; this is only courtesy, so it may fail.
+                libc::setpriority(libc::PRIO_PROCESS, 0, 10);
                 // 4. Empty network namespace, and a PID namespace so the
                 //    program cannot signal anything outside its own sandbox.
                 if isolate_network {
@@ -232,6 +256,7 @@ impl PreparedSandbox {
                 }
                 // 5. Landlock, irreversible, last.
                 landlock::restrict_self(ruleset_fd).map_err(io::Error::from_raw_os_error)?;
+                calls::refuse_bulk_allocation().map_err(io::Error::from_raw_os_error)?;
                 Ok(())
             });
         }
@@ -437,7 +462,10 @@ impl SandboxBackend for LinuxSandboxBackend {
         }
 
         /* --- resources -------------------------------------------------- */
-        let cgroup = if policy.memory_max_bytes.is_some() || policy.max_processes.is_some() {
+        let limited = policy.memory_max_bytes.is_some()
+            || policy.max_processes.is_some()
+            || policy.cpu_millis.is_some();
+        let cgroup = if limited {
             let parent = self.cgroup_parent.as_ref().ok_or_else(|| {
                 SandboxError::Unavailable(
                     "resource limits were requested but no delegated cgroup subtree exists"
@@ -453,10 +481,18 @@ impl SandboxBackend for LinuxSandboxBackend {
         } else {
             None
         };
+        let cpu = match (&cgroup, policy.cpu_millis) {
+            (Some(group), Some(millis)) => Some(
+                CpuLimit::start(group.path(), f64::from(millis) / 1000.0)
+                    .map_err(SandboxError::SetupFailed)?,
+            ),
+            _ => None,
+        };
         let cgroup_procs = cgroup.as_ref().map(|c| terminated(&c.procs_file()));
 
         Ok(PreparedSandbox {
             ruleset,
+            cpu,
             cgroup,
             cgroup_procs,
             uid: unsafe { libc::getuid() },

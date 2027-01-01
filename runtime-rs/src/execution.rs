@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, Semaphore};
 
+use crate::admission::{Admission, Claimant, Refused};
 use crate::capabilities::{
     registry::CapabilityRegistry, tokio_util_shim::CancelToken, CapabilityContext,
     CapabilityDescriptor,
@@ -26,6 +27,9 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const RUNTIME_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_MAX_CONCURRENT_EXECUTIONS: usize = 8;
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+/// The longest wait for room. It comes before the time limit of the work itself;
+/// the control plane waits this much longer for an answer.
+const LONGEST_WAIT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -77,6 +81,8 @@ pub struct Outcome {
     pub output: Option<serde_json::Value>,
     pub error: Option<ExecutionError>,
     pub duration_ms: u64,
+    /// Part of it that was spent waiting for room.
+    pub queued_ms: u64,
     pub disposition: Disposition,
 }
 
@@ -86,6 +92,8 @@ pub struct ExecuteInput {
     pub workspace_id: String,
     pub payload: serde_json::Value,
     pub timeout_ms: u64,
+    /// Whose turn it is when the machine has no room for everything.
+    pub claimant: Claimant,
 }
 
 pub struct Engine {
@@ -99,6 +107,8 @@ pub struct Engine {
     /// tell two identical requests apart, and it forgets everything on restart.
     permits: Arc<Semaphore>,
     capacity: usize,
+    /// Without one, everything starts as soon as a permit is free.
+    admission: Option<Arc<Admission>>,
     in_flight: Arc<Mutex<HashMap<String, CancelToken>>>,
     pub outputs: OutputHub,
     store: Arc<dyn ExecutionStore>,
@@ -157,12 +167,23 @@ impl Engine {
             workspaces: Arc::new(workspaces),
             permits: Arc::new(Semaphore::new(capacity)),
             capacity,
+            admission: None,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             outputs: OutputHub::default(),
             store,
             registry,
             instance_id: instance_id.into(),
         }
+    }
+
+    /// Lets heavy work in only when the machine has room for it.
+    pub fn with_admission(mut self, admission: Arc<Admission>) -> Self {
+        self.admission = Some(admission);
+        self
+    }
+
+    pub fn resources(&self) -> Option<crate::admission::Snapshot> {
+        self.admission.as_ref().map(|a| a.snapshot())
     }
 
     pub fn capacity(&self) -> usize {
@@ -330,6 +351,7 @@ impl Engine {
                     ),
                 )),
                 duration_ms: started.elapsed().as_millis() as u64,
+                queued_ms: 0,
                 disposition: Disposition::Refused,
             });
         }
@@ -354,6 +376,7 @@ impl Engine {
                     ),
                 )),
                 duration_ms: started.elapsed().as_millis() as u64,
+                queued_ms: 0,
                 disposition: Disposition::Refused,
             });
         }
@@ -388,6 +411,7 @@ impl Engine {
                     format!("execution {} is already running", input.execution_id),
                 )),
                 duration_ms: started.elapsed().as_millis() as u64,
+                queued_ms: 0,
                 disposition: Disposition::InProgress,
             });
         }
@@ -436,6 +460,7 @@ impl Engine {
                 ),
             )),
             duration_ms: started.elapsed().as_millis() as u64,
+            queued_ms: 0,
             disposition: Disposition::UnknownOutcome,
         })
     }
@@ -472,6 +497,7 @@ impl Engine {
                     ),
                 )),
                 duration_ms: started.elapsed().as_millis() as u64,
+                queued_ms: 0,
                 disposition: Disposition::Refused,
             };
         }
@@ -508,6 +534,7 @@ impl Engine {
             // The ORIGINAL execution's measured duration, not the microseconds
             // this lookup took — the caller is being told about that run.
             duration_ms: record.outcome.duration_ms,
+            queued_ms: 0,
             disposition: Disposition::Replayed,
         }
     }
@@ -537,6 +564,53 @@ impl Engine {
         } else {
             input.timeout_ms
         });
+
+        // Room first, then a permit: what waits for memory must not keep the small
+        // work out. The time limit starts when the work can.
+        let mut reservation = None;
+        let demand = self.admission.as_ref().and_then(|admission| {
+            let capability = self.registry.get(&input.kind)?;
+            let demand =
+                capability.demand(&input.payload, &input.workspace_id, &self.workspaces)?;
+            Some((admission, demand))
+        });
+        if let Some((admission, demand)) = demand {
+            let claimant = input.claimant.clone();
+            match admission
+                .enter(demand, claimant, &cancel, LONGEST_WAIT)
+                .await
+            {
+                Ok(room) => reservation = Some(Arc::new(room)),
+                // Nothing has run, so nothing is recorded: the same request may come again.
+                Err(refused) => {
+                    let _ = self.store.abandon_unstarted(&input.execution_id);
+                    let (status, error) = match refused {
+                        Refused::Cancelled => (
+                            Status::Cancelled,
+                            ExecutionError::new(
+                                ErrorCode::Cancelled,
+                                "cancelled before it had started",
+                            ),
+                        ),
+                        Refused::Busy(why) => (
+                            Status::Failed,
+                            ExecutionError::new(
+                                ErrorCode::ResourceBusy,
+                                format!(
+                                    "nothing was started: the machine had no room for {} s, {why}",
+                                    LONGEST_WAIT.as_secs()
+                                ),
+                            ),
+                        ),
+                    };
+                    return self
+                        .finish_unrecorded(&input.execution_id, status, error, started)
+                        .await;
+                }
+            }
+        }
+        let queued = started.elapsed();
+        let admitted = Instant::now();
 
         let outcome = {
             let permit =
@@ -581,7 +655,7 @@ impl Engine {
                     }
                 };
 
-            let remaining = timeout.saturating_sub(started.elapsed());
+            let remaining = timeout.saturating_sub(admitted.elapsed());
 
             let ctx = CapabilityContext {
                 execution_id: input.execution_id.clone(),
@@ -596,6 +670,7 @@ impl Engine {
                 // be cut off).
                 deadline: Instant::now() + remaining,
                 output: self.outputs.feed(&input.execution_id),
+                reservation: reservation.clone(),
             };
 
             // The registry lookup already succeeded in `execute`; re-fetching
@@ -665,15 +740,19 @@ impl Engine {
             }
         };
 
-        self.finish(
-            &input.execution_id,
-            descriptor,
-            outcome.0,
-            outcome.1,
-            outcome.2,
-            started,
-        )
-        .await
+        drop(reservation);
+        let mut done = self
+            .finish(
+                &input.execution_id,
+                descriptor,
+                outcome.0,
+                outcome.1,
+                outcome.2,
+                started,
+            )
+            .await;
+        done.queued_ms = queued.as_millis() as u64;
+        done
     }
 
     fn instance_id(&self) -> &str {
@@ -697,6 +776,7 @@ impl Engine {
             output: None,
             error: Some(ExecutionError::new(code, message)),
             duration_ms: started.elapsed().as_millis() as u64,
+            queued_ms: 0,
             disposition: Disposition::Refused,
         }
     }
@@ -748,6 +828,7 @@ impl Engine {
                     format!("execution ran but its terminal record could not be committed: {err}"),
                 )),
                 duration_ms,
+                queued_ms: 0,
                 disposition: Disposition::Refused,
             };
         }
@@ -771,6 +852,7 @@ impl Engine {
             output,
             error,
             duration_ms,
+            queued_ms: 0,
             disposition: Disposition::New,
         }
     }
@@ -800,6 +882,7 @@ impl Engine {
             output: None,
             error: Some(error),
             duration_ms,
+            queued_ms: 0,
             disposition: Disposition::Refused,
         }
     }
@@ -820,6 +903,7 @@ fn refuse(
         output: None,
         error: Some(ExecutionError::new(code, message)),
         duration_ms: started.elapsed().as_millis() as u64,
+        queued_ms: 0,
         disposition: Disposition::Refused,
     }
 }
@@ -885,6 +969,7 @@ mod tests {
             workspace_id: "ws".into(),
             payload,
             timeout_ms,
+            claimant: Claimant::default(),
         }
     }
 
@@ -1235,6 +1320,56 @@ mod tests {
             .await;
         assert_eq!(second.disposition, Disposition::Replayed);
         assert_eq!(second.status, Status::Failed);
+    }
+
+    /// Heavy work waits for room without using up its time limit, and can be
+    /// called off. Small work is not held up by it.
+    #[tokio::test]
+    async fn heavy_work_waits_for_room_and_small_work_does_not() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        let free = Arc::new(AtomicU64::new(0));
+        let machine = free.clone();
+        let admission = Admission::new(
+            Box::new(move || crate::admission::Host {
+                memory_total: 8 << 30,
+                memory_available: machine.load(Ordering::SeqCst),
+                sandbox_available: u64::MAX,
+                memory_pressure: 0.0,
+                cores: 4.0,
+            }),
+            HashMap::new(),
+            Box::new(|_, _| ()),
+        );
+        let engine = Arc::new(engine_for(dir.path(), 1).with_admission(admission));
+        let start = |id: &'static str| {
+            let engine = engine.clone();
+            let run = serde_json::json!({ "program": "fixture", "args": ["sleep", "10"] });
+            tokio::spawn(async move { engine.execute(input(id, "process.exec", run, 1_000)).await })
+        };
+        let called_off = start("called-off");
+        let waits = start("waits");
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        let small = serde_json::json!({ "paths": ["a.txt"] });
+        let small = engine
+            .execute(input("small", "hash.files", small, 1_000))
+            .await;
+        assert_eq!(small.status, Status::Succeeded, "the only permit is free");
+        assert_eq!(engine.resources().unwrap().waiting, 2);
+
+        assert!(engine.cancel("called-off").await);
+        let called_off = called_off.await.unwrap();
+        assert_eq!(called_off.status, Status::Cancelled);
+        assert_eq!(called_off.disposition, Disposition::Refused, "it never ran");
+
+        free.store(4 << 30, Ordering::SeqCst);
+        let done = waits.await.unwrap();
+        assert_ne!(done.status, Status::TimedOut, "{:?}", done.error);
+        assert!(done.queued_ms >= 1_000, "{}", done.queued_ms);
+        // The same id again: what never ran may be asked for once more.
+        let again = start("called-off").await.unwrap();
+        assert_eq!(again.disposition, Disposition::New);
     }
 
     /// 50 distinct real processes through the engine at once, bounded by the

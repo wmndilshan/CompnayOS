@@ -128,7 +128,8 @@ mod tests {
             .unwrap();
         let size = || std::fs::metadata(&path).unwrap().len();
         assert!(size() < 1_000_000, "the commit itself did not checkpoint");
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        // Takes two seconds alone; the test above keeps a slow disk busy for longer.
+        let deadline = std::time::Instant::now() + 2 * PATIENCE;
         while size() < 6_000_000 {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(50));

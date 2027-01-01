@@ -14,13 +14,15 @@ function AgentDetailPage() {
 
   const repositories = useQuery({ queryKey: ["repositories"], queryFn: () => getRepositories({ data: {} }) });
   const navigate = useNavigate();
-  const [work, setWork] = useState({ objective: "", acceptance: "", repositoryId: "", dollars: "" });
+  const [work, setWork] = useState({ objective: "", acceptance: "", repositoryId: "", dollars: "", priority: "0" });
   const options = (repositories.data ?? []).filter((r) => r.companyId === agent.data?.companyId && r.workspaceId).map((r) => ({ value: r.id, label: r.name }));
+
+  const priorities = [{ value: "0", label: "Normal" }, { value: "1", label: "High" }, { value: "2", label: "Urgent" }];
 
   const start = useMutation({
     mutationFn: () => {
       const costMicroUsd = Math.round(Number(work.dollars) * 1e6);
-      return postStartAgentRun({ data: { agentId, objective: work.objective, acceptance: work.acceptance, repositoryId: work.repositoryId || undefined, ...(costMicroUsd > 0 ? { missionLimits: { costMicroUsd } } : {}) } });
+      return postStartAgentRun({ data: { agentId, objective: work.objective, acceptance: work.acceptance, repositoryId: work.repositoryId || undefined, priority: Number(work.priority), ...(costMicroUsd > 0 ? { missionLimits: { costMicroUsd } } : {}) } });
     },
     onSuccess: (run) => navigate({ to: "/runs/$runId", params: { runId: run.id } }),
   });
@@ -46,6 +48,7 @@ function AgentDetailPage() {
                 <FormField label="Objective"><Textarea value={work.objective} onChange={(e) => setWork({ ...work, objective: e.detail.value })} /></FormField>
                 <FormField label="Done when" description="Optional"><Textarea rows={2} value={work.acceptance} onChange={(e) => setWork({ ...work, acceptance: e.detail.value })} /></FormField>
                 <FormField label="Repository" description="Optional"><Select placeholder="None" selectedOption={options.find((o) => o.value === work.repositoryId) ?? null} options={options} onChange={(e) => setWork({ ...work, repositoryId: e.detail.selectedOption.value! })} /></FormField>
+                <FormField label="Priority" description="Who goes first when not everything can run at once"><Select selectedOption={priorities.find((p) => p.value === work.priority)!} options={priorities} onChange={(e) => setWork({ ...work, priority: e.detail.selectedOption.value! })} /></FormField>
                 <FormField label="Spending limit in US dollars" description="For everything this work leads to. $3 if empty."><Input type="number" inputMode="decimal" value={work.dollars} onChange={(e) => setWork({ ...work, dollars: e.detail.value })} /></FormField>
               </SpaceBetween>
             </Form>

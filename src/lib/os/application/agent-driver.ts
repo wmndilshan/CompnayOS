@@ -1,4 +1,3 @@
-import { availableParallelism, loadavg } from "node:os";
 import { newId } from "../domain/ids.ts";
 import type { AgentRun, OrganizationalActor } from "../domain/runtime-types.ts";
 import { getSql } from "@/lib/db";
@@ -239,7 +238,7 @@ const loop = new AgentLoop({
 
 /* --- Starting work -------------------------------------------------------- */
 
-export async function startWork(input: { agentId: string; companyId: string; startedBy: string; objective: string; acceptance?: string; repositoryId?: string | null; limits?: Partial<RunLimits>; missionLimits: RunLimits; strategy?: AgentSession["strategy"]; mission?: { runId: string; parentRunId: string; baseCommit: string | null; purpose: string; mayDelegate: boolean } }): Promise<AgentRun> {
+export async function startWork(input: { agentId: string; companyId: string; startedBy: string; objective: string; acceptance?: string; repositoryId?: string | null; limits?: Partial<RunLimits>; missionLimits: RunLimits; strategy?: AgentSession["strategy"]; priority?: number; mission?: { runId: string; parentRunId: string; baseCommit: string | null; purpose: string; mayDelegate: boolean } }): Promise<AgentRun> {
   const baseCommit = input.mission ? input.mission.baseCommit : input.repositoryId ? await workspaceManager.headOf(input.repositoryId) : null;
   const run = await agentRuntime.startAgentRun({ agentId: input.agentId, parentRunId: input.mission?.parentRunId ?? null, actor: input.startedBy });
   const session: AgentSession = {
@@ -253,12 +252,14 @@ export async function startWork(input: { agentId: string; companyId: string; sta
     repositoryId: input.repositoryId ?? null,
     baseCommit,
     startedBy: input.startedBy,
+    priority: input.priority ?? 0,
     limits: { ...DEFAULT_RUN_LIMITS, ...input.limits },
     missionLimits: input.missionLimits,
     plan: [],
     compactedBefore: 0,
     rejectedCompletions: 0,
     waiting: false,
+    forgotten: false,
     result: null,
   };
   if (session.strategy !== "solo" && (input.mission?.mayDelegate ?? true) && (await team(session, input.agentId)).length) session.purpose = "coordinate";
@@ -297,6 +298,7 @@ async function startTask(task: MissionTask): Promise<boolean> {
     acceptance: task.acceptance,
     repositoryId: coordinator.repositoryId,
     missionLimits: coordinator.missionLimits,
+    priority: coordinator.priority,
     mission: { runId: coordinator.missionRunId, parentRunId: coordinator.runId, baseCommit: coordinator.baseCommit, purpose: !task.reviewOf ? "task" : briefing?.risky ? "review-risky" : "review", mayDelegate: mayDelegate(task) },
   });
   // A review is bound to the patch that exists now, by id and so by content.
@@ -387,8 +389,8 @@ async function reassignTasks(drive: (runId: string, work: () => Promise<void>) =
       await sql`update mission_tasks set state = 'FAILED', summary = ${"The agent became unavailable before it began."}, updated_at = now() where id = ${task.id} and state = 'PENDING'`;
     }
   }
-  const failed = await sql`select t.* from mission_tasks t join agents a on a.id = t.agent_id join agent_runs r on r.id = t.coordinator_run_id
-    where t.state = 'FAILED' and t.summary like 'The agent became unavailable%' and a.status = 'unavailable' and r.state <> all(${ENDED})
+  const failed = await sql`select t.* from mission_tasks t join agent_runs r on r.id = t.coordinator_run_id
+    where t.state = 'FAILED' and t.summary like 'The agent became unavailable%' and r.state <> all(${ENDED})
       and not exists (select 1 from runtime_messages m where m.id = 'rmsg_' || t.id) limit 20`;
   for (const task of failed.map(mapTask)) {
     const lead = (await loadAgentRun(task.coordinatorRunId))!;
@@ -434,9 +436,12 @@ export async function missionRuns(missionRunId: string): Promise<AgentRun[]> {
 
 /* --- The driver ----------------------------------------------------------- */
 
-/** More runs on a machine at its limit would finish later, not sooner. One run
- *  always goes on. */
-const strained = () => process.availableMemory() < 400 * 1024 * 1024 || loadavg()[0] > availableParallelism() * 3;
+/** Heavy work waits at the worker, which knows the machine. While a queue has
+ *  formed there, more runs would only make it longer. One run always goes on. */
+const strained = async () => {
+  const machine = (await executionRuntime.health?.().catch(() => null))?.resources;
+  return process.availableMemory() < 400 * 1024 * 1024 || (machine?.waiting ?? 0) >= 2;
+};
 
 interface Drive {
   handle: DriveHandle;
@@ -449,6 +454,7 @@ export class AgentDriver {
   private readonly drives = new Map<string, Drive>();
   private readonly maxRuns = setting("COMPANYOS_MAX_ACTIVE_RUNS", 4);
   private readonly perCompany = setting("COMPANYOS_MAX_ACTIVE_RUNS_PER_COMPANY", 4);
+  private readonly keepDays = setting("COMPANYOS_KEEP_DAYS", 0);
   private timer: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
   private sweptAt = 0;
@@ -492,7 +498,7 @@ export class AgentDriver {
     await step("orphans", endOrphans);
     await step("starting tasks", startReadyTasks);
     await step("claims", async () => {
-      while (this.drives.size < this.maxRuns && !(this.drives.size && strained())) {
+      while (this.drives.size < this.maxRuns && !(this.drives.size && (await strained()))) {
         const runId = await claimNextRun(this.token, this.perCompany);
         if (!runId) break;
         void this.drive(runId, (handle) => loop.drive(runId, handle));
@@ -507,6 +513,8 @@ export class AgentDriver {
     if (Date.now() - this.sweptAt > 60_000) {
       this.sweptAt = Date.now();
       await step("sweeps", enqueueScheduledSweeps);
+      // Deletes nothing unless the operator has said after how many days.
+      if (this.keepDays) await step("retention", async () => (await getSql())`select forget_old_runs(${this.keepDays}::int, 50)`);
     }
     await step("jobs", () => jobWorker.runOnce());
   }

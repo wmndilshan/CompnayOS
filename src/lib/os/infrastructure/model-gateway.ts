@@ -108,6 +108,10 @@ export class ModelGateway implements AgentModelPort {
     return this.catalogue.models[model]?.contextTokens ?? 32_000;
   }
 
+  highestCost(models: string[], inputTokens: number, outputTokens: number): number {
+    return Math.max(0, ...models.map((id) => this.catalogue.models[id]?.price).filter((p) => p !== undefined).map((p) => inputTokens * p.input + outputTokens * p.output));
+  }
+
   private key(provider: string): string | undefined {
     return this.env[this.catalogue.providers[provider].keyVariable]?.trim() || undefined;
   }

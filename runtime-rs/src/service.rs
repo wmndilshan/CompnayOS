@@ -30,7 +30,7 @@ use pb::{
     CancelRequest, CancelResponse, ExecuteRequest, ExecuteResponse,
     ExecutionDisposition as PbDisposition, ExecutionError as PbError,
     ExecutionMetrics as PbMetrics, ExecutionStatus as PbStatus, HealthRequest, HealthResponse,
-    OutputChunk, OutputSource, WatchRequest,
+    OutputChunk, OutputSource, Resources, WatchRequest,
 };
 
 fn to_pb_disposition(disposition: Disposition) -> PbDisposition {
@@ -146,6 +146,11 @@ impl ExecutionRuntime for ExecutionRuntimeService {
         // executionId and replays the result the abandoned call produced.
         // Cancelling an execution is a deliberate `Cancel` RPC, never an
         // accident of the transport.
+        let asks = req.metadata.unwrap_or_default();
+        let claimant = crate::admission::Claimant {
+            priority: asks.priority,
+            owner: asks.owner,
+        };
         let engine = Arc::clone(&self.engine);
         let execution = tokio::spawn(async move {
             engine
@@ -155,6 +160,7 @@ impl ExecutionRuntime for ExecutionRuntimeService {
                     workspace_id: req.workspace_id,
                     payload,
                     timeout_ms: req.timeout_ms,
+                    claimant,
                 })
                 .await
         });
@@ -188,6 +194,7 @@ impl ExecutionRuntime for ExecutionRuntimeService {
             }),
             metrics: Some(PbMetrics {
                 duration_ms: outcome.duration_ms,
+                queued_ms: outcome.queued_ms,
             }),
             disposition: to_pb_disposition(outcome.disposition) as i32,
         }))
@@ -276,6 +283,16 @@ impl ExecutionRuntime for ExecutionRuntimeService {
             version: RUNTIME_VERSION.to_string(),
             protocol_version: PROTOCOL_VERSION,
             capabilities: self.engine.capabilities(),
+            resources: self.engine.resources().map(|now| Resources {
+                memory_total: now.host.memory_total,
+                memory_available: now.host.memory_available,
+                memory_pressure: now.host.memory_pressure,
+                cores: now.host.cores,
+                memory_reserved: now.reserved_memory,
+                cores_reserved: now.reserved_cores,
+                running: now.running as u32,
+                waiting: now.waiting as u32,
+            }),
         }))
     }
 }

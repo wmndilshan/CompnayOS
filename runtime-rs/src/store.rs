@@ -199,6 +199,11 @@ create table if not exists execution_records (
   protocol_version     integer not null,
   idempotency_class    text not null
 );
+create table if not exists work_usage (
+  kind        text primary key,
+  runs        text not null,
+  updated_ms  integer not null
+);
 ";
 
 /// SQLite-backed store.
@@ -280,6 +285,37 @@ impl Durability {
 }
 
 impl SqliteExecutionStore {
+    /// What earlier work used, by kind. Only a help for estimates: without it
+    /// every kind counts as unknown.
+    pub fn known_usage(&self) -> std::collections::HashMap<String, crate::admission::Usage> {
+        let read = || -> Option<_> {
+            let conn = self.conn.lock().ok()?;
+            let old = now_ms().saturating_sub(90 * 24 * 3600 * 1000) as i64;
+            let _ = conn.execute("delete from work_usage where updated_ms < ?1", [old]);
+            let mut all = conn.prepare("select kind, runs from work_usage").ok()?;
+            let rows = all
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .ok()?;
+            Some(
+                rows.flatten()
+                    .filter_map(|(kind, runs)| Some((kind, serde_json::from_str(&runs).ok()?)))
+                    .collect(),
+            )
+        };
+        read().unwrap_or_default()
+    }
+
+    pub fn keep_usage(&self, kind: &str, usage: &crate::admission::Usage) {
+        let Ok(conn) = self.conn.lock() else { return };
+        let runs = serde_json::to_string(usage).unwrap_or_default();
+        let _ = conn.execute_batch("pragma synchronous = normal");
+        let _ = conn.execute(
+            "insert into work_usage (kind, runs, updated_ms) values (?1, ?2, ?3)
+             on conflict (kind) do update set runs = excluded.runs, updated_ms = excluded.updated_ms",
+            rusqlite::params![kind, runs, now_ms() as i64],
+        );
+    }
+
     /// What opening the store also does, for a worker that stays up for days.
     pub fn expire_old_results(&self) -> Result<usize, StoreError> {
         let conn = self

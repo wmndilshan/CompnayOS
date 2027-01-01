@@ -139,6 +139,15 @@ async function speed(worker: Worker, ws: string, store: string, repeats: number)
     }
     report[op] = spread(times);
   }
+  // Several agents ask at the same moment.
+  for (const askers of [2, 4]) {
+    const times = await Promise.all(Array.from({ length: askers }, async (_, a) => {
+      const own: number[] = [];
+      for (let i = 0; i < 8; i++) own.push((await worker.ask(ws, ops.context(names[(a * 3 + i) % names.length]))).ms);
+      return own;
+    }));
+    report[`contextBy${askers}AtOnce`] = spread(times.flat());
+  }
   return report;
 }
 

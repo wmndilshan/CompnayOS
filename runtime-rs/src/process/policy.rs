@@ -102,6 +102,10 @@ pub struct ProcessSpec {
     /// Text the program reads from stdin, which then ends. Absent means closed.
     #[serde(default)]
     pub stdin: Option<String>,
+    /// Names of services that run beside the program, in its sandbox. See
+    /// [`crate::capabilities::service`].
+    #[serde(default)]
+    pub services: Vec<String>,
 }
 
 /// A spec that has passed every policy check. Constructed ONLY by
@@ -744,6 +748,7 @@ mod tests {
             stderr_limit_bytes: None,
             sandbox_profile: None,
             stdin: None,
+            services: Vec::new(),
         }
     }
 

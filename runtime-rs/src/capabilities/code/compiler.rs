@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::admission::{Admission, Demand};
 use crate::sandbox::{PreparedSandbox, SandboxBackend, SandboxProfile};
 
 const SERVER: &str = include_str!("ts_server.js");
@@ -44,6 +45,7 @@ pub struct Compilers {
     sandbox: Arc<dyn SandboxBackend>,
     /// Repositories whose `node_modules` their own worktrees may read.
     repositories: Vec<PathBuf>,
+    admission: Option<Arc<Admission>>,
     running: Mutex<Vec<Arc<Compiler>>>,
 }
 
@@ -106,8 +108,15 @@ impl Compilers {
             limit,
             sandbox,
             repositories,
+            admission: None,
             running: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Starts a compiler only when the machine has room for one.
+    pub fn with_admission(mut self, admission: Arc<Admission>) -> Self {
+        self.admission = Some(admission);
+        self
     }
 
     /// Asks the compiler of one worktree. Gives up at `until` or when `stop`
@@ -221,6 +230,18 @@ impl Compilers {
             Vec::new(),
             readable,
         );
+        let room = match &self.admission {
+            Some(admission) => Some(
+                admission
+                    .enter_now(Demand {
+                        kind: format!("typescript {}", repository_of(root).display()),
+                        memory_limit: policy.memory_max_bytes.unwrap_or(0),
+                        background: true,
+                    })
+                    .map_err(|why| format!("no room for a compiler: {why}"))?,
+            ),
+            None => None,
+        };
         let id = format!("companyos-exec-compiler-{}-{number}", std::process::id());
         let sandbox = self
             .sandbox
@@ -251,10 +272,19 @@ impl Compilers {
         let held = sandbox.clone();
         let working = Arc::new(Mutex::new(None));
         let status = working.clone();
+        let admission = self.admission.clone();
+        if let (Some(room), Some(group)) = (&room, sandbox.accounts()) {
+            room.watch(group);
+        }
         std::thread::Builder::new()
             .name("typescript".into())
             .spawn(move || {
-                serve(command, &inbox, &status);
+                let wanted = || admission.as_ref().is_some_and(|a| a.short_of_memory());
+                serve(command, &inbox, &status, &wanted);
+                if let Some(room) = room {
+                    let (peak, seconds) = held.used();
+                    room.observe(peak, seconds);
+                }
                 held.kill_all();
                 let _ = std::fs::remove_dir_all(home);
             })
@@ -301,19 +331,41 @@ pub(crate) fn dependencies_of(
     ours.then_some(modules)
 }
 
+/// The repository a worktree belongs to, or the folder itself. Only a name.
+pub(crate) fn repository_of(place: &Path) -> PathBuf {
+    let link = std::fs::read_to_string(place.join(".git")).unwrap_or_default();
+    link.strip_prefix("gitdir:")
+        .and_then(|l| Path::new(l.trim()).ancestors().nth(3))
+        .unwrap_or(place)
+        .to_path_buf()
+}
+
 /// Runs the child on its own thread for as long as it lives: the kernel kills it
 /// when the thread that started it ends (`PR_SET_PDEATHSIG`).
 fn serve(
     mut command: tokio::process::Command,
     inbox: &Receiver<Question>,
     working: &Mutex<Option<Instant>>,
+    wanted: &dyn Fn() -> bool,
 ) {
     let Ok(mut child) = command.as_std_mut().spawn() else {
         return;
     };
     let mut to = child.stdin.take().expect("stdin was piped");
     let mut from = BufReader::new(child.stdout.take().expect("stdout was piped"));
-    while let Ok(Question { line, reply }) = inbox.recv_timeout(IDLE) {
+    let mut idle = Instant::now();
+    loop {
+        let Question { line, reply } = match inbox.recv_timeout(Duration::from_secs(1)) {
+            Ok(question) => question,
+            Err(RecvTimeoutError::Disconnected) => break,
+            // It can be started again; what waits for its memory cannot go on without.
+            Err(RecvTimeoutError::Timeout) => {
+                if idle.elapsed() > IDLE || (idle.elapsed() > JUST_USED && wanted()) {
+                    break;
+                }
+                continue;
+            }
+        };
         let mut answer = String::new();
         *lock(working) = Some(Instant::now());
         let sent = to.write_all(line.as_bytes()).and_then(|()| {
@@ -331,6 +383,7 @@ fn serve(
             Err(e) => Err(format!("unreadable answer: {e}")),
         };
         let _ = reply.send(answer);
+        idle = Instant::now();
     }
     let _ = child.kill();
     let _ = child.wait();

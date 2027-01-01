@@ -1,8 +1,8 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { Box, Button, Container, ExpandableSection, ContentLayout, Form, FormField, Header, Input, Select, SpaceBetween, Table } from "@cloudscape-design/components";
-import { getCompanies, getKnowledge, getRepositories, postKnowledgeDecision, postRepository, postRepositoryCommand } from "@/lib/os/fns";
+import { Box, Button, Checkbox, Container, ExpandableSection, ContentLayout, Form, FormField, Header, Input, Select, SpaceBetween, Table } from "@cloudscape-design/components";
+import { getCompanies, getCredentials, getKnowledge, getRepositories, postKnowledgeDecision, postRepository, postRepositoryCommand, postRepositoryRemote } from "@/lib/os/fns";
 
 export const Route = createFileRoute("/_console/repositories")({ component: RepositoriesPage });
 
@@ -13,13 +13,13 @@ function RepositoriesPage() {
   const repositories = useQuery({ queryKey: ["repositories"], queryFn: () => getRepositories({ data: {} }) });
   const companies = useQuery({ queryKey: ["companies"], queryFn: () => getCompanies() });
   const [link, setLink] = useState({ companyId: "", name: "", workspaceId: "" });
-  const [command, setCommand] = useState({ repositoryId: "", toolId: "test.run", words: "" });
+  const [command, setCommand] = useState({ repositoryId: "", toolId: "test.run", words: "", postgres: false });
   const refresh = () => qc.invalidateQueries({ queryKey: ["repositories"] });
   const add = useMutation({ mutationFn: () => postRepository({ data: link }), onSuccess: refresh });
   const set = useMutation({
     mutationFn: () => {
       const [program, ...args] = command.words.trim().split(/\s+/);
-      return postRepositoryCommand({ data: { repositoryId: command.repositoryId, toolId: command.toolId as "test.run", program, args } });
+      return postRepositoryCommand({ data: { repositoryId: command.repositoryId, toolId: command.toolId as "test.run", program, args, services: command.postgres ? ["postgres"] : [] } });
     },
     onSuccess: refresh,
   });
@@ -34,7 +34,8 @@ function RepositoriesPage() {
           columnDefinitions={[
             { id: "name", header: "Name", cell: (r) => r.name },
             { id: "workspace", header: "Worker workspace", cell: (r) => r.workspaceId ?? "not linked" },
-            { id: "commands", header: "Checks", cell: (r) => r.commands.map((c) => <div key={c.toolId}>{c.toolId}: <Box variant="code">{c.command}</Box></div>) },
+            { id: "publishing", header: "Published at", cell: (r) => (r.publishing ? `${r.publishing.remote}, ${r.publishing.baseBranch}${r.publishing.allowMerge ? ", merging on" : ""}` : "nowhere") },
+            { id: "commands", header: "Checks", cell: (r) => r.commands.map((c) => <div key={c.toolId}>{c.toolId}: <Box variant="code">{c.command}</Box>{c.services.length ? ` with ${c.services.join(", ")}` : ""}</div>) },
           ]}
           items={repositories.data ?? []}
           loading={repositories.isLoading}
@@ -59,12 +60,39 @@ function RepositoriesPage() {
                 <FormField label="Repository"><Select selectedOption={pick(repositoryOptions, command.repositoryId)} options={repositoryOptions} onChange={(e) => setCommand({ ...command, repositoryId: e.detail.selectedOption.value! })} /></FormField>
                 <FormField label="Tool"><Select selectedOption={pick(TOOLS, command.toolId)} options={TOOLS} onChange={(e) => setCommand({ ...command, toolId: e.detail.selectedOption.value! })} /></FormField>
                 <FormField label="Command" description="A program and its arguments, separated by spaces. No shell runs it."><Input value={command.words} onChange={(e) => setCommand({ ...command, words: e.detail.value })} placeholder="npm test" /></FormField>
+                <Checkbox checked={command.postgres} onChange={(e) => setCommand({ ...command, postgres: e.detail.checked })} description="Empty, only for this check, and gone with it. Its address is in DATABASE_URL and in the PG variables.">Give it a temporary PostgreSQL</Checkbox>
               </SpaceBetween>
             </Form>
           </form>
         </Container>
+        <Publishing repositories={repositories.data ?? []} onSaved={refresh} />
       </SpaceBetween>
     </ContentLayout>
+  );
+}
+
+function Publishing({ repositories, onSaved }: { repositories: { id: string; companyId: string; name: string }[]; onSaved: () => void }) {
+  const credentials = useQuery({ queryKey: ["credentials"], queryFn: () => getCredentials({ data: {} }), retry: false });
+  const [form, setForm] = useState({ repositoryId: "", remote: "", baseBranch: "main", credentialId: "", allowMerge: false });
+  const save = useMutation({ mutationFn: () => postRepositoryRemote({ data: form }), onSuccess: onSaved });
+  const companyId = repositories.find((r) => r.id === form.repositoryId)?.companyId;
+  const repositoryOptions = repositories.map((r) => ({ value: r.id, label: r.name }));
+  const credentialOptions = (credentials.data ?? []).filter((c) => c.companyId === companyId && c.provider === "github").map((c) => ({ value: c.id, label: c.name }));
+  const pick = (options: { value: string; label: string }[], value: string) => options.find((o) => o.value === value) ?? null;
+  return (
+    <Container header={<Header variant="h2" description="Approved work goes here as a branch and a pull request, each time a person asks for it. Agents cannot publish.">Set where work is published</Header>}>
+      <form onSubmit={(e) => (e.preventDefault(), save.mutate())}>
+        <Form actions={<Button formAction="submit" loading={save.isPending} disabled={!form.repositoryId || !form.remote || !form.baseBranch || !form.credentialId}>Save</Button>} errorText={save.isError ? (save.error as Error).message : undefined}>
+          <SpaceBetween size="m">
+            <FormField label="Repository"><Select selectedOption={pick(repositoryOptions, form.repositoryId)} options={repositoryOptions} onChange={(e) => setForm({ ...form, repositoryId: e.detail.selectedOption.value!, credentialId: "" })} /></FormField>
+            <FormField label="GitHub repository"><Input value={form.remote} onChange={(e) => setForm({ ...form, remote: e.detail.value })} placeholder="owner/name" /></FormField>
+            <FormField label="Target branch"><Input value={form.baseBranch} onChange={(e) => setForm({ ...form, baseBranch: e.detail.value })} /></FormField>
+            <FormField label="Credential" description={'A stored credential with the provider "github". A fine-grained token for this one repository needs: contents and pull requests to write, checks and commit statuses to read.'}><Select selectedOption={pick(credentialOptions, form.credentialId)} options={credentialOptions} empty="No github credential in this company" onChange={(e) => setForm({ ...form, credentialId: e.detail.selectedOption.value! })} /></FormField>
+            <Checkbox checked={form.allowMerge} onChange={(e) => setForm({ ...form, allowMerge: e.detail.checked })}>People may merge from here, when GitHub's checks and branch rules allow it</Checkbox>
+          </SpaceBetween>
+        </Form>
+      </form>
+    </Container>
   );
 }
 

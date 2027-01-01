@@ -42,6 +42,7 @@ import { JobWorker } from "./job-worker.ts";
 import { MapJobHandlerRegistry } from "./job-registry.ts";
 import { createApprovalExpirySweepHandler, createHealthSweepHandler, createWorkspaceHashHandler, scheduleKeyForTick } from "./job-handlers.ts";
 import { createExecutionRuntime, resolveExecutionRuntimeMode } from "../infrastructure/execution-runtime-selection.ts";
+import type { ExecutionRuntimePort } from "../ports/execution-runtime.ts";
 
 export const authorityGate = new AuthorityGate(pgliteAuthorityStore);
 export const mailbox = new Mailbox(pgliteMailboxStore, authorityGate);
@@ -60,7 +61,18 @@ export const healthRuntime = new HealthRuntime(pgliteHealthStore);
  *  governance, permissions, skills, approvals, jobs and audit stay entirely
  *  in the control plane either way (§2/§8). */
 export const executionRuntimeMode = resolveExecutionRuntimeMode();
-export const executionRuntime = createExecutionRuntime();
+const worker = createExecutionRuntime();
+/** Programs say whose work they are, so that the worker can let companies take
+ *  turns and put urgent missions first. */
+export const executionRuntime: ExecutionRuntimePort = {
+  id: worker.id,
+  health: worker.health && (() => worker.health!()),
+  cancel: worker.cancel && ((executionId) => worker.cancel!(executionId)),
+  async execute(request) {
+    const session = request.kind === "process.exec" && request.metadata?.agentRunId ? await sqlAgentSessionStore.load(request.metadata.agentRunId) : null;
+    return worker.execute(session ? { ...request, metadata: { ...request.metadata, priority: session.priority, owner: session.companyId } } : request);
+  },
+};
 
 const workspaces = new SqlCodingWorkspaceStore();
 const codeTools = createCodeToolRegistry({ execution: executionRuntime, workspaces });

@@ -29,6 +29,11 @@ message ExecutionMetadata {
   string agent_run_id = 1;
   string tool_execution_id = 2;
   string background_job_id = 3;
+  // Order while the machine has no room for everything. Never permission.
+  // 0 normal, 1 urgent, 2 first.
+  uint32 priority = 4;
+  // Whose work it is (a company). Owners take turns.
+  string owner = 5;
 }
 
 message ExecuteRequest {
@@ -73,6 +78,8 @@ message ExecutionError {
 // unmeasured gauge on the wire is fabricated telemetry (§31).
 message ExecutionMetrics {
   uint64 duration_ms = 1;
+  // Part of it that was spent waiting for room on the machine.
+  uint64 queued_ms = 2;
 }
 
 // What the idempotency layer did with a request (Phase D Slice 10 §26). A
@@ -125,6 +132,20 @@ message HealthRequest {
   uint32 protocol_version = 1;
 }
 
+// The machine as the worker sees it now, in bytes and cores.
+message Resources {
+  uint64 memory_total = 1;
+  uint64 memory_available = 2;
+  // Percent of the last ten seconds in which something waited for memory.
+  double memory_pressure = 3;
+  double cores = 4;
+  // Set aside for work that runs.
+  uint64 memory_reserved = 5;
+  double cores_reserved = 6;
+  uint32 running = 7;
+  uint32 waiting = 8;
+}
+
 message HealthResponse {
   bool ready = 1;
   uint32 active_executions = 2;
@@ -138,6 +159,8 @@ message HealthResponse {
   // (§45). `ready` above is false when this is false: a runtime that cannot
   // deduplicate cannot safely accept work.
   bool execution_store_ready = 7;
+  // Absent when this worker lets everything in.
+  Resources resources = 8;
 }
 
 message WatchRequest {

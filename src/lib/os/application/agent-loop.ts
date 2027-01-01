@@ -358,6 +358,19 @@ class Drive {
     if (all) await this.stop("BUDGET_EXHAUSTED", `The mission's limit is reached: ${all}.`);
   }
 
+  /** Colleagues share the mission's budget. Without this, all of them could pass
+   *  the check above at once and together go far over it. */
+  private async holdBudget(models: string[], inputTokens: number): Promise<void> {
+    const { model, sessions } = this.deps;
+    const cost = model.highestCost(models, inputTokens, MAX_OUTPUT_TOKENS);
+    while (!(await sessions.holdBudget(this.runId, cost, inputTokens + MAX_OUTPUT_TOKENS))) {
+      await new Promise((r) => setTimeout(r, 1_000));
+      await this.deps.checkpoints.processCheckpoint(this.runId, "AFTER_TOOL");
+      await this.current();
+      await this.stopAtLimits();
+    }
+  }
+
   private async compact(window: number): Promise<void> {
     // Half the window leaves room for the tools, the answer and a bad estimate.
     const above = Math.min(COMPACT_ABOVE_TOKENS, window / 2);
@@ -376,6 +389,8 @@ class Drive {
     handle.attention = new AbortController();
     handle.text = "";
     const messages: ModelMessage[] = view(this.messages, session.compactedBefore).map(({ seq, createdAt: _, ...m }) => ({ ...m, ...(this.opaque.has(`${this.runId}:${seq}`) ? { opaque: this.opaque.get(`${this.runId}:${seq}`) } : {}) }));
+    const input = [system, ...messages].reduce((sum, m) => sum + sizeOf({ ...m, seq: 0 } as StoredMessage), 0);
+    await this.holdBudget(models, input);
     let reply;
     try {
       reply = await deps.model.complete(
@@ -388,6 +403,7 @@ class Drive {
       return this.stop("MODEL_UNAVAILABLE", `No model answered: ${error.message}`);
     } finally {
       handle.text = "";
+      await deps.sessions.releaseBudget(this.runId);
     }
     const { opaque, ...message } = reply.message;
     const calls = message.toolCalls ?? [];

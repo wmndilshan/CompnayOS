@@ -521,6 +521,7 @@ mod tests {
             stderr_limit_bytes: None,
             sandbox_profile: None,
             stdin: None,
+            services: Vec::new(),
         }
     }
 
@@ -637,6 +638,7 @@ mod tests {
             stderr_limit_bytes: None,
             sandbox_profile: None,
             stdin: None,
+            services: Vec::new(),
         };
         let out = run(&f, s, 10_000).await;
         let lines: Vec<&str> = out.stdout.lines().collect();

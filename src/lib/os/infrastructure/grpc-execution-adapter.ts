@@ -10,6 +10,7 @@ import type {
   ExecutionRuntimeHealth,
   ExecutionRuntimePort,
   ExecutionStatus,
+  MachineResources,
 } from "../ports/execution-runtime.ts";
 import type { DispositionedResult, ExecutionDisposition } from "./execution-record.ts";
 import type { Json } from "../domain/types.ts";
@@ -31,6 +32,9 @@ const DEFAULT_TIMEOUT_MS = 30_000;
  *  server's own TIMED_OUT answer wins the race and the caller gets a typed
  *  result rather than a transport DEADLINE_EXCEEDED. */
 const DEADLINE_SLACK_MS = 5_000;
+/** How long the worker lets heavy work wait for room before the time limit of
+ *  the work itself begins (`LONGEST_WAIT` in runtime-rs/src/execution.rs). */
+const QUEUE_MS = 600_000;
 
 const PROTO_PATH = resolvePath(dirname(fileURLToPath(import.meta.url)), "../../../../runtime-rs/proto/execution.proto");
 
@@ -46,7 +50,7 @@ interface WireExecuteResponse {
   status: string | number;
   outputJson: string;
   error?: WireError | null;
-  metrics?: { durationMs: string | number } | null;
+  metrics?: { durationMs: string | number; queuedMs?: string | number } | null;
   disposition?: string | number | null;
 }
 
@@ -58,6 +62,7 @@ interface WireHealthResponse {
   protocolVersion: number;
   capabilities: string[];
   executionStoreReady?: boolean;
+  resources?: Record<string, string | number> | null;
 }
 
 interface ExecutionRuntimeClient extends grpc.Client {
@@ -139,6 +144,7 @@ export class GrpcRustExecutionAdapter implements ExecutionRuntimePort {
       protocolVersion: Number(wire.protocolVersion ?? 0),
       capabilities: wire.capabilities ?? [],
       executionStoreReady: Boolean(wire.executionStoreReady),
+      resources: wire.resources ? (Object.fromEntries(Object.entries(wire.resources).map(([name, value]) => [name, Number(value)])) as unknown as MachineResources) : null,
     };
   }
 
@@ -158,7 +164,8 @@ export class GrpcRustExecutionAdapter implements ExecutionRuntimePort {
     }
 
     const timeoutMs = request.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    const watch = request.onOutput ? this.watch(request.executionId, request.onOutput, timeoutMs + DEADLINE_SLACK_MS) : null;
+    const patienceMs = timeoutMs + DEADLINE_SLACK_MS + (request.kind === "process.exec" ? QUEUE_MS : 0);
+    const watch = request.onOutput ? this.watch(request.executionId, request.onOutput, patienceMs) : null;
     let ran = false;
     try {
       const wire = await this.call<WireExecuteResponse>(
@@ -174,9 +181,11 @@ export class GrpcRustExecutionAdapter implements ExecutionRuntimePort {
             agentRunId: request.metadata?.agentRunId ?? "",
             toolExecutionId: request.metadata?.toolExecutionId ?? "",
             backgroundJobId: request.metadata?.backgroundJobId ?? "",
+            priority: request.metadata?.priority ?? 0,
+            owner: request.metadata?.owner ?? "",
           },
         },
-        timeoutMs + DEADLINE_SLACK_MS,
+        patienceMs,
       );
 
       ran = toDisposition(wire.disposition) === "NEW";
@@ -187,7 +196,7 @@ export class GrpcRustExecutionAdapter implements ExecutionRuntimePort {
         status,
         ...(output ? { output } : {}),
         ...(wire.error?.code ? { error: { code: toErrorCode(wire.error.code), message: wire.error.message } } : {}),
-        metrics: { durationMs: Number(wire.metrics?.durationMs ?? Date.now() - startedAt) },
+        metrics: { durationMs: Number(wire.metrics?.durationMs ?? Date.now() - startedAt), queuedMs: Number(wire.metrics?.queuedMs ?? 0) },
         disposition: toDisposition(wire.disposition),
       };
     } catch (err) {

@@ -105,6 +105,17 @@ impl OwnFolder {
         let target = std::path::PathBuf::from("/etc/hosts");
         target.exists().then(|| (self.0.join(".hosts"), target))
     }
+
+    /// `/etc/passwd` with nobody in it but this process's own number, called
+    /// `check`: `initdb` refuses to work for a user without a name. The host's
+    /// own file stays unreadable.
+    fn users(&self) -> std::io::Result<(std::path::PathBuf, std::path::PathBuf)> {
+        let made = self.0.join(".passwd");
+        // SAFETY: both only read this process's ids.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        std::fs::write(&made, format!("check:x:{uid}:{gid}::/:/bin/sh\n"))?;
+        Ok((made, std::path::PathBuf::from("/etc/passwd")))
+    }
 }
 
 /// Deletes what a killed worker left behind. The name holds the worker's pid;
@@ -176,9 +187,16 @@ pub struct ProcessExec {
     /// uses. Computing it per-execution would let a mid-flight PATH change
     /// alter the sandbox's shape.
     toolchain_prefixes: Vec<std::path::PathBuf>,
+    postgres: Option<super::service::Postgres>,
 }
 
 impl ProcessExec {
+    /// Lets checks ask for a temporary PostgreSQL.
+    pub fn with_postgres(mut self, postgres: Option<super::service::Postgres>) -> Self {
+        self.postgres = postgres;
+        self
+    }
+
     pub fn new(policy: Arc<ProcessPolicy>) -> Self {
         Self::with_backend(policy, LinuxSandboxBackend::shared())
     }
@@ -194,6 +212,7 @@ impl ProcessExec {
             supervisor: ProcessSupervisor::new(),
             sandbox,
             toolchain_prefixes,
+            postgres: None,
         }
     }
 
@@ -208,6 +227,7 @@ impl ProcessExec {
             supervisor: ProcessSupervisor::with_term_grace(grace),
             sandbox: LinuxSandboxBackend::shared(),
             toolchain_prefixes,
+            postgres: None,
         }
     }
 }
@@ -240,6 +260,44 @@ impl Capability for ProcessExec {
             description: "Runs one allowlisted executable with structured argv under real process-group supervision",
             test_seam: false,
         }
+    }
+
+    fn demand(
+        &self,
+        input: &serde_json::Value,
+        workspace: &str,
+        workspaces: &crate::workspace::WorkspaceRegistry,
+    ) -> Option<crate::admission::Demand> {
+        // What is not a valid request is refused when it is carried out.
+        let spec: ProcessSpec = serde_json::from_value(input.clone()).ok()?;
+        let profile = spec
+            .sandbox_profile
+            .as_deref()
+            .map_or(Some(SandboxProfile::default_profile()), |name| {
+                SandboxProfile::from_str(name).ok()
+            })?;
+        let root = workspaces.root(workspace)?;
+        let place = root.join(spec.working_directory.as_deref().unwrap_or("."));
+        // Worktrees of one repository count as one.
+        let repository = crate::capabilities::code::compiler::repository_of(&place);
+        // Hashed, because arguments can hold what should not be stored.
+        use sha2::Digest;
+        let same = format!(
+            "{}\0{}\0{}\0{:?}{}",
+            repository.display(),
+            profile.as_str(),
+            spec.program,
+            spec.args,
+            spec.services.join(",")
+        );
+        Some(crate::admission::Demand {
+            kind: sha2::Sha256::digest(same)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect(),
+            memory_limit: profile.memory_max_bytes()?,
+            background: false,
+        })
     }
 
     async fn execute(&self, ctx: &CapabilityContext, input: serde_json::Value) -> CapabilityResult {
@@ -342,10 +400,17 @@ impl Capability for ProcessExec {
                 .insert("PYTHONDONTWRITEBYTECODE".into(), on);
             lent.push(venv);
         }
-        let (writable_root, also_writable, readable) = match profile {
+        let services = super::service::add(
+            &spec.services,
+            self.postgres.as_ref(),
+            profile,
+            &mut approved,
+        )?;
+        let (writable_root, also_writable, mut readable) = match profile {
             SandboxProfile::Script => (own.0.clone(), vec![], vec![worktree]),
             _ => (worktree, vec![own.0.clone()], vec![]),
         };
+        readable.extend(services);
         let mut written_to = vec![own.0.clone()];
         if writable_root != own.0 {
             written_to.push(writable_root.clone());
@@ -358,6 +423,12 @@ impl Capability for ProcessExec {
         );
         sandbox_policy.filesystem.read_only_mounts =
             lent.into_iter().flatten().chain(own.hosts()).collect();
+        if !spec.services.is_empty() {
+            let users = own.users().map_err(|e| {
+                CapabilityError::new(ErrorCode::Internal, format!("preparing the service: {e}"))
+            })?;
+            sandbox_policy.filesystem.read_only_mounts.push(users);
+        }
         let prepared = self.sandbox.prepare(&sandbox_policy, &id).map_err(|e| {
             // SANDBOX_UNAVAILABLE, and deliberately NOT retryable: a host
             // that cannot enforce isolation will not be able to a moment
@@ -388,6 +459,9 @@ impl Capability for ProcessExec {
             prepared.member_list(),
         )
         .map_err(|why| CapabilityError::new(ErrorCode::DiskLimitExceeded, why))?;
+        if let (Some(reservation), Some(group)) = (&ctx.reservation, prepared.accounts()) {
+            reservation.watch(group);
+        }
         let run = self.supervisor.run_watched(
             &approved,
             &ctx.cancel,
@@ -396,15 +470,20 @@ impl Capability for ProcessExec {
             Some(Arc::clone(&ctx.output)),
         );
         tokio::pin!(run);
+        let hold = |still| prepared.hold(still);
         let mut too_much = None;
         let outcome = tokio::select! {
             outcome = &mut run => outcome,
-            why = disk.exceeded() => {
+            why = disk.exceeded(&hold) => {
                 too_much = Some(why);
                 prepared.kill_all();
                 run.await
             }
         };
+        if let Some(reservation) = &ctx.reservation {
+            let (peak, seconds) = prepared.used();
+            reservation.observe(peak, seconds);
+        }
         let outcome = outcome.map_err(|e| {
             // A spawn that never happened. Distinct from a process that
             // ran and failed: nothing executed, so nothing could have had
@@ -719,6 +798,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_service_is_only_what_the_operator_offers_and_only_for_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _g) = ctx_for(dir.path());
+        let policy = ProcessPolicy::with_interpreters(&std::env::var("PATH").unwrap(), "");
+        let Ok(policy) = policy else {
+            eprintln!("SKIPPED: a production program is not installed");
+            return;
+        };
+        let exec = ProcessExec::new(Arc::new(policy));
+        for (services, profile, why) in [
+            (vec!["postgres"], "TEST", "EXECUTION_RUNTIME_POSTGRES"),
+            (vec!["postgres"], "SCRIPT", "only a check"),
+            (vec!["redis"], "TEST", "only service"),
+            (vec!["postgres", "postgres"], "TEST", "only service"),
+        ] {
+            let input = serde_json::json!({ "program": "node", "args": ["--version"], "sandboxProfile": profile, "services": services });
+            let refused = exec.execute(&ctx, input).await.unwrap_err();
+            assert!(refused.message.contains(why), "{}", refused.message);
+        }
+    }
+
+    #[tokio::test]
     async fn python_checks_use_the_repositorys_virtual_environment() {
         let path = std::env::var("PATH").unwrap();
         let Ok(policy) = ProcessPolicy::with_interpreters(&path, "python3") else {
@@ -783,6 +884,33 @@ mod tests {
         let payload = serde_json::json!({ "program": "fixture", "args": ["grow-file", "big", "257"], "sandboxProfile": "SCRIPT" });
         let refused = format!("{:?}", capability().execute(&ctx, payload).await);
         assert!(refused.contains("DiskLimitExceeded"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn space_cannot_be_taken_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _g) = ctx_for(dir.path());
+        let payload = serde_json::json!({ "program": "fixture", "args": ["take-space"], "sandboxProfile": "SCRIPT" });
+        let result = capability().execute(&ctx, payload).await.unwrap();
+        assert_eq!(result["stdout"], "true true true\n");
+    }
+
+    #[test]
+    fn the_same_command_in_two_worktrees_of_a_repository_is_one_kind_of_work() {
+        let dir = tempfile::tempdir().unwrap();
+        for tree in ["a", "b"] {
+            std::fs::create_dir(dir.path().join(tree)).unwrap();
+            let link = format!("gitdir: /r/.git/worktrees/{tree}\n");
+            std::fs::write(dir.path().join(tree).join(".git"), link).unwrap();
+        }
+        let (ctx, _g) = ctx_for(dir.path());
+        let kind = |folder: &str, argument: &str| {
+            let input = serde_json::json!({ "program": "fixture", "args": [argument], "workingDirectory": folder, "sandboxProfile": "TEST" });
+            let demand = capability().demand(&input, "ws", &ctx.workspaces);
+            demand.expect("a program always needs room").kind
+        };
+        assert_eq!(kind("a", "x"), kind("b", "x"));
+        assert_ne!(kind("a", "x"), kind("a", "y"));
     }
 
     #[tokio::test]

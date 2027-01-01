@@ -78,4 +78,6 @@ export interface AgentModelPort {
   /** The models a role may use, best first. */
   modelsFor(role: string, purpose: string): string[];
   contextTokens(model: string): number;
+  /** What a call can cost at most, in micro-dollars, whichever model answers. */
+  highestCost(models: string[], inputTokens: number, outputTokens: number): number;
 }

@@ -70,12 +70,16 @@ export interface AgentSession {
   repositoryId: string | null;
   baseCommit: string | null;
   startedBy: string;
+  /** Whose turn comes first when not everything fits: 0 normal, 1 urgent, 2 first. */
+  priority: number;
   limits: RunLimits;
   missionLimits: RunLimits;
   plan: PlanStep[];
   compactedBefore: number;
   rejectedCompletions: number;
   waiting: boolean;
+  /** Its messages and tool results were deleted after the time the operator set. */
+  forgotten: boolean;
   result: SessionResult | null;
 }
 
@@ -94,6 +98,10 @@ export interface AgentSessionStore {
   /** Adds one message and returns its number. Null when `sourceMessageId` was added before. */
   append(runId: string, message: Omit<StoredMessage, "seq">, sourceMessageId?: string): Promise<number | null>;
   recordModelCall(session: AgentSession, attempt: ModelAttempt): Promise<void>;
+  /** Sets aside what one model call may use of the mission's budget. False while
+   *  the calls of colleagues could use up what is left. */
+  holdBudget(runId: string, costMicroUsd: number, tokens: number): Promise<boolean>;
+  releaseBudget(runId: string): Promise<void>;
   usage(runId: string): Promise<Usage>;
   missionUsage(missionRunId: string): Promise<Usage>;
   /** Messages handed over at a checkpoint and not yet part of the conversation. */

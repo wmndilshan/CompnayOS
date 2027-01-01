@@ -39,14 +39,16 @@ await Promise.all(chosen.map(async ({ set, repository, tasks }, n) => {
       for (const { task, needs } of tasks) {
         const r = await client.execute({ executionId: `c-${id++}`, kind: "code.query", workspaceId: "repo", payload: { op: "context", query: [task, added[`${repository}: ${task}`]].filter(Boolean).join("\n"), budgetTokens }, timeoutMs: 60_000 });
         if (r.status !== "SUCCEEDED") throw new Error(JSON.stringify(r.error));
-        const { chunks, leftOut = [], estimatedTokens } = r.output as unknown as { chunks: { path: string; line: number; endLine: number }[]; leftOut?: string[]; estimatedTokens: number };
+        const { chunks, leftOut = [], estimatedTokens } = r.output as unknown as { chunks: { path: string; line: number; endLine: number; shown?: [number, number][] }[]; leftOut?: string[]; estimatedTokens: number };
         const named = leftOut.map((l) => /^(.*):(\d+)-(\d+) /.exec(l)!).map(([, path, line, endLine]) => ({ path, line: Number(line), endLine: Number(endLine) }));
+        /** Of a shortened section only the lines that it shows count. */
+        const text = chunks.flatMap(({ path, line, endLine, shown }) => (shown?.length ? shown.map(([a, b]) => ({ path, line: a, endLine: b })) : [{ path, line, endLine }]));
         const missing = (sections: typeof chunks) => needs.filter(([path, line]) => {
           const at = readFileSync(join(root, repository, path), "utf8").split("\n").findIndex((l) => l.startsWith(line)) + 1;
           if (!at) throw new Error(`${repository}: ${path} has no line that starts with ${line}`);
           return !sections.some((c) => c.path === path && c.line <= at && at <= c.endLine);
         });
-        const [notGiven, nowhere] = [missing(chunks), missing([...chunks, ...named])];
+        const [notGiven, nowhere] = [missing(text), missing([...chunks, ...named])];
         for (const key of [`${set}, ${budgetTokens} tokens`, `  ${repository}, ${budgetTokens} tokens`]) {
           const count = total.get(key)!;
           count.places += needs.length;

@@ -82,6 +82,8 @@ export const EXECUTION_KINDS = [
   "git.patch.validate",
   // Commits an approved patch on a new branch. No checkout, no remote.
   "git.branch.create",
+  // Reads that commit back, to build the same one at a code host.
+  "git.branch.read",
   // Read-only code intelligence. Rust-only, like the Git family: one index,
   // not two implementations that must agree.
   "code.query",
@@ -103,6 +105,10 @@ export interface ExecutionMetadata {
   agentRunId?: string;
   toolExecutionId?: string;
   backgroundJobId?: string;
+  /** Whose turn comes first when the machine has no room for everything. */
+  priority?: number;
+  /** Whose work it is. Owners take turns. */
+  owner?: string;
 }
 
 export interface ExecutionRequest {
@@ -215,6 +221,8 @@ export interface ExecutionError {
  *  something actually samples it. */
 export interface ExecutionMetrics {
   durationMs: number;
+  /** Part of it that was spent waiting for room on the machine. */
+  queuedMs?: number;
 }
 
 export interface ExecutionResult {
@@ -225,7 +233,22 @@ export interface ExecutionResult {
   metrics?: ExecutionMetrics;
 }
 
+/** The machine as the worker sees it, in bytes and cores. */
+export interface MachineResources {
+  memoryTotal: number;
+  memoryAvailable: number;
+  /** Percent of the last ten seconds in which something waited for memory. */
+  memoryPressure: number;
+  cores: number;
+  memoryReserved: number;
+  coresReserved: number;
+  running: number;
+  waiting: number;
+}
+
 export interface ExecutionRuntimeHealth {
+  /** Null when the runtime lets everything in. */
+  resources?: MachineResources | null;
   ready: boolean;
   activeExecutions: number;
   capacity: number;
@@ -459,6 +482,8 @@ export interface ProcessExecPayload {
    *  The child's environment is otherwise built from nothing: the worker's own
    *  environment is never inherited, in whole or in part. */
   environment?: Record<string, string>;
+  /** What the worker runs beside the program, in the program's own sandbox. */
+  services?: string[];
   /** The process's own budget. The EFFECTIVE timeout is the MINIMUM of this
    *  and the execution deadline (§24) — this never extends a deadline. */
   timeoutMs?: number;
@@ -664,6 +689,15 @@ export interface GitBranchCreateOutput {
   headCommit: string;
   staleBase: boolean;
   conflict: string | null;
+}
+
+/** `git.branch.read`. `raw` is the commit object as git stores it. */
+export interface GitBranchReadOutput {
+  commit: string;
+  tree: string;
+  parent: string;
+  raw: string;
+  files: ({ path: string; deleted: true } | { path: string; mode: "100644" | "100755"; content: string; deleted?: undefined })[];
 }
 
 /** `git.patch.validate` — validation ONLY.
