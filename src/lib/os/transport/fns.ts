@@ -218,7 +218,7 @@ const limits = z
 
 /** Gives an agent an objective. It starts within a second. */
 export const postStartAgentRun = post
-  .validator(z.object({ agentId: id, objective: text(20_000), acceptance: z.string().max(8_000).optional(), repositoryId: id.optional(), limits: limits.optional(), missionLimits: limits.optional(), strategy: z.enum(["auto", "solo", "team"]).optional() }))
+  .validator(z.object({ agentId: id, objective: text(20_000), acceptance: z.string().max(8_000).optional(), repositoryId: id.optional(), limits: limits.optional(), missionLimits: limits.optional(), strategy: z.enum(["auto", "solo", "team"]).optional(), priority: z.number().int().min(0).max(2).optional() }))
   .handler(async ({ data, context }) => {
     const { actorId, companyId } = await requireAccess(context.caller, "agent", data.agentId, "operate");
     if (data.repositoryId && (await requireAccess(context.caller, "repository", data.repositoryId, "operate")).companyId !== companyId) throw new AccessError(404);
@@ -334,12 +334,13 @@ export const getRunWork = get.validator(byId).handler(async ({ data, context }) 
 export const getPatch = get.validator(byId).handler(async ({ data, context }) => {
   await requireAccess(context.caller, "patch", data.id, "read");
   const { loadDelivery, loadPatch, loadPatchBody, loadReviews } = await import("../infrastructure/workspace-manager.ts");
+  const { loadPublication } = await import("../infrastructure/publisher.ts");
   const patch = (await loadPatch(data.id))!;
-  return { patch, body: await loadPatchBody(patch.patchSha256), reviews: await loadReviews(data.id), delivery: await loadDelivery(data.id) };
+  return { patch, body: await loadPatchBody(patch.patchSha256), reviews: await loadReviews(data.id), delivery: await loadDelivery(data.id), publication: await loadPublication(data.id) };
 });
 
 /** Puts an approved patch on a new local branch. Separate from the approval, and
- *  it pushes and merges nothing: that stays with a person. */
+ *  it publishes and merges nothing: those are decisions of their own below. */
 export const postDeliverPatch = post.validator(z.object({ patchId: id, sha256: z.string().length(64) })).handler(async ({ data, context }) => {
   const { actorId, companyId } = await requireAccess(context.caller, "patch", data.patchId, "manage");
   const { loadPatch } = await import("../infrastructure/workspace-manager.ts");
@@ -348,6 +349,34 @@ export const postDeliverPatch = post.validator(z.object({ patchId: id, sha256: z
   const delivery = await workspaceManager.deliver(data.patchId, companyId, actorId);
   await org.audit(companyId, actorId, "patch.delivered", "patch", data.patchId, `Patch ${data.patchId} (sha256 ${data.sha256.slice(0, 12)}) is commit ${delivery.commit?.slice(0, 12)} on ${delivery.branch}.`);
   return delivery;
+});
+
+/** Publishes the commit and opens a pull request. No tool of an agent leads
+ *  here. The intent is on record before anything leaves. */
+export const postPublishPatch = post.validator(z.object({ patchId: id, commit: z.string().regex(/^[0-9a-f]{40}([0-9a-f]{24})?$/), automation: z.boolean().optional() })).handler(async ({ data, context }) => {
+  const { actorId, companyId } = await requireAccess(context.caller, "patch", data.patchId, "manage");
+  const { loadDelivery } = await import("../infrastructure/workspace-manager.ts");
+  const { publish } = await import("../infrastructure/publisher.ts");
+  const { workspaceManager } = await import("../application/composition-root.ts");
+  if ((await loadDelivery(data.patchId))?.commit !== data.commit) throw new Error("This is not the commit you looked at. Load it again.");
+  await org.audit(companyId, actorId, "patch.publish_requested", "patch", data.patchId, `Publishing commit ${data.commit.slice(0, 12)}${data.automation ? ", with its changes to workflows" : ""}.`);
+  const published = await publish(workspaceManager, { patchId: data.patchId, companyId, actorId, automation: data.automation });
+  await org.audit(companyId, actorId, "patch.published", "patch", data.patchId, `Commit ${published.commit.slice(0, 12)} is ${published.url} on ${published.branch}.`);
+  return published;
+});
+
+export const getPublicationStatus = get.validator(byId).handler(async ({ data, context }) => {
+  await requireAccess(context.caller, "patch", data.id, "read");
+  return (await import("../infrastructure/publisher.ts")).publicationStatus(data.id);
+});
+
+/** `accept` repeats the warnings the person saw. A new one stops the merge. */
+export const postMergePatch = post.validator(z.object({ patchId: id, accept: z.array(z.string().max(500)).max(10) })).handler(async ({ data, context }) => {
+  const { actorId, companyId } = await requireAccess(context.caller, "patch", data.patchId, "manage");
+  await org.audit(companyId, actorId, "patch.merge_requested", "patch", data.patchId, `Merge asked for${data.accept.length ? ` in spite of: ${data.accept.join(" ")}` : ""}.`);
+  const merged = await (await import("../infrastructure/publisher.ts")).merge({ ...data, actorId });
+  await org.audit(companyId, actorId, "patch.merged", "patch", data.patchId, `${merged.url} is merged as ${merged.mergeCommit?.slice(0, 12)}.`);
+  return merged;
 });
 
 /** A person's decision about exactly the bytes they looked at. It publishes
@@ -400,14 +429,15 @@ export const getRepositories = get.validator(inCompany).handler(async ({ data, c
   const { getSql } = await import("@/lib/db");
   const { listRepositoryToolCommands } = await import("../infrastructure/developer-tool-store.ts");
   const sql = await getSql();
-  const rows = await sql`select r.id, r.name, r.runtime_workspace_id, p.company_id from repositories r join projects p on p.id = r.project_id where p.company_id = any(${await companyScope(context.caller, data.companyId)}) order by r.name`;
+  const rows = await sql`select r.id, r.name, r.runtime_workspace_id, p.company_id, m.remote, m.base_branch, m.allow_merge from repositories r join projects p on p.id = r.project_id left join repository_remotes m on m.repository_id = r.id where p.company_id = any(${await companyScope(context.caller, data.companyId)}) order by r.name`;
   return Promise.all(
     rows.map(async (r) => ({
       id: String(r.id),
       companyId: String(r.company_id),
       name: String(r.name),
       workspaceId: r.runtime_workspace_id == null ? null : String(r.runtime_workspace_id),
-      commands: (await listRepositoryToolCommands(String(r.id))).map((c) => ({ toolId: c.toolId, command: [c.program, ...c.args].join(" "), enabled: c.enabled !== false })),
+      publishing: r.remote == null ? null : { remote: String(r.remote), baseBranch: String(r.base_branch), allowMerge: Boolean(r.allow_merge) },
+      commands: (await listRepositoryToolCommands(String(r.id))).map((c) => ({ toolId: c.toolId, command: [c.program, ...c.args].join(" "), services: [...(c.services ?? [])], enabled: c.enabled !== false })),
     })),
   );
 });
@@ -431,10 +461,20 @@ export const postRepository = post
     return { id: repositoryId };
   });
 
+/** Where approved work is published. Who may set it decides where code goes. */
+export const postRepositoryRemote = post
+  .validator(z.object({ repositoryId: id, remote: z.string().regex(/^[A-Za-z0-9-]{1,39}\/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/), baseBranch: z.string().regex(/^(?!companyos\/)(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$/), credentialId: id, allowMerge: z.boolean() }))
+  .handler(async ({ data, context }) => {
+    const { actorId, companyId } = await requireAccess(context.caller, "repository", data.repositoryId, "govern");
+    await (await import("../infrastructure/publisher.ts")).setRemote({ ...data, companyId });
+    await org.audit(companyId, actorId, "repository.remote_set", "repository", data.repositoryId, `Approved work goes to ${data.remote}, branch ${data.baseBranch}. Merging from here: ${data.allowMerge ? "on" : "off"}.`);
+    return { ok: true };
+  });
+
 /** What `lint.run`, `test.run` and `build.run` start in this repository. No
  *  agent can change it. */
 export const postRepositoryCommand = post
-  .validator(z.object({ repositoryId: id, toolId: z.enum(["lint.run", "test.run", "build.run"]), program: z.string().min(1).max(500), args: z.array(z.string().max(2_000)).max(100), selectors: z.record(z.string().max(100), z.array(z.string().max(2_000)).max(50)).optional(), enabled: z.boolean().optional() }))
+  .validator(z.object({ repositoryId: id, toolId: z.enum(["lint.run", "test.run", "build.run"]), program: z.string().min(1).max(500), args: z.array(z.string().max(2_000)).max(100), selectors: z.record(z.string().max(100), z.array(z.string().max(2_000)).max(50)).optional(), services: z.array(z.enum(["postgres"])).max(1).optional(), enabled: z.boolean().optional() }))
   .handler(async ({ data, context }) => {
     const { actorId, companyId } = await requireAccess(context.caller, "repository", data.repositoryId, "govern");
     const { setRepositoryToolCommand } = await import("../infrastructure/developer-tool-store.ts");
@@ -488,6 +528,13 @@ export const getRuntimeHealth = get.handler(async ({ context }) => {
     }),
   );
   return results.filter((r): r is typeof r & { health: NonNullable<(typeof r)["health"]> } => r.health !== null);
+});
+
+/** What the worker's machine has, has promised, and who waits for it. */
+export const getMachine = get.handler(async ({ context }) => {
+  await requireSomewhere(context.caller, "read");
+  const { executionRuntime } = await import("../application/composition-root.ts");
+  return (await executionRuntime.health?.().catch(() => null))?.resources ?? null;
 });
 
 /* --- Background jobs ------------------------------------------------------ */

@@ -25,9 +25,13 @@ export function mapTask(r: Row): MissionTask {
   };
 }
 
+/** A task whose agent became unavailable counts as running until the runtime has
+ *  said who goes on with it, or its coordinator would take it for lost. */
 export async function loadTasks(coordinatorRunId: string): Promise<MissionTask[]> {
   const sql = await getSql();
-  return (await sql`select * from mission_tasks where coordinator_run_id = ${coordinatorRunId} order by created_at, id`).map(mapTask);
+  const rows = await sql`select t.*, t.state = 'FAILED' and t.summary like 'The agent became unavailable%' and not exists (select 1 from runtime_messages m where m.id = 'rmsg_' || t.id) as moving
+    from mission_tasks t where coordinator_run_id = ${coordinatorRunId} order by created_at, id`;
+  return rows.map((r) => mapTask(r.moving ? { ...r, state: "RUNNING" } : r));
 }
 
 export async function loadTaskOfRun(runId: string): Promise<MissionTask | null> {

@@ -108,8 +108,13 @@ export interface RepositoryToolCommand {
    *  a key that is not present is a refusal. The agent picks from a menu the
    *  operator wrote; it does not write the menu. */
   selectors?: Readonly<Record<string, readonly string[]>>;
+  /** What runs beside the check, in its sandbox and only as long as it does. */
+  services?: readonly CheckService[];
   enabled: boolean;
 }
+
+export const CHECK_SERVICES = ["postgres"] as const;
+export type CheckService = (typeof CHECK_SERVICES)[number];
 
 /** Where configuration comes from. A port, so the durable store (Postgres via
  *  `org-store`) and an in-memory test double implement the identical contract
@@ -321,6 +326,7 @@ function resolveWith(
       timeoutMs: definition.timeoutMs,
       stdoutLimitBytes: definition.outputLimitBytes,
       stderrLimitBytes: definition.outputLimitBytes,
+      ...(command.services?.length ? { services: [...command.services] } : {}),
     },
   };
 }

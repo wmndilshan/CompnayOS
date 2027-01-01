@@ -17,6 +17,9 @@ function workerToken(address: string): string {
 
 export function workerClientOptions(address: string): Partial<grpc.ClientOptions> {
   return {
+    // A call may wait for minutes. A worker that is gone without a word is noticed this way.
+    "grpc.keepalive_time_ms": 20_000,
+    "grpc.keepalive_timeout_ms": 10_000,
     interceptors: [
       (options, nextCall) =>
         new grpc.InterceptingCall(nextCall(options), {

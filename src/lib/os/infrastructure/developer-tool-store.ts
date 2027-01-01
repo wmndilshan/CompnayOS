@@ -6,6 +6,7 @@ import type { CodingWorkspacePort } from "../application/developer-tool-runtime.
 import {
   DEVELOPER_TOOL_IDS,
   isDeveloperToolId,
+  type CheckService,
   type DeveloperToolId,
   type RepositoryToolCommand,
   type RepositoryToolConfigPort,
@@ -68,6 +69,7 @@ interface CommandRow {
   program: string;
   args: string;
   selectors: string;
+  services: string;
   enabled: boolean;
 }
 
@@ -79,7 +81,7 @@ export class SqlRepositoryToolConfigStore implements RepositoryToolConfigPort {
   ): Promise<RepositoryToolCommand | null> {
     const sql = await getSql();
     const rows = (await sql`
-      select repository_id, tool_id, program, args, selectors, enabled
+      select repository_id, tool_id, program, args, selectors, services, enabled
       from repository_tool_commands
       where repository_id = ${repositoryId} and tool_id = ${toolId}
     `) as unknown as CommandRow[];
@@ -97,6 +99,7 @@ export class SqlRepositoryToolConfigStore implements RepositoryToolConfigPort {
       program: row.program,
       args: parseArgs(row.args, context),
       selectors: parseSelectors(row.selectors, context),
+      services: parseArgs(row.services, context) as CheckService[],
       enabled: Boolean(row.enabled),
     };
   }
@@ -110,6 +113,7 @@ export async function setRepositoryToolCommand(input: {
   program: string;
   args: string[];
   selectors?: Record<string, string[]>;
+  services?: readonly CheckService[];
   enabled?: boolean;
 }): Promise<void> {
   if (!isDeveloperToolId(input.toolId)) {
@@ -120,12 +124,13 @@ export async function setRepositoryToolCommand(input: {
   const selectors = JSON.stringify(input.selectors ?? {});
   const enabled = input.enabled ?? true;
   await sql`
-    insert into repository_tool_commands (id, repository_id, tool_id, program, args, selectors, enabled, updated_at)
-    values (${newId("rtc")}, ${input.repositoryId}, ${input.toolId}, ${input.program}, ${args}, ${selectors}, ${enabled}, ${isoNow()})
+    insert into repository_tool_commands (id, repository_id, tool_id, program, args, selectors, services, enabled, updated_at)
+    values (${newId("rtc")}, ${input.repositoryId}, ${input.toolId}, ${input.program}, ${args}, ${selectors}, ${JSON.stringify(input.services ?? [])}, ${enabled}, ${isoNow()})
     on conflict (repository_id, tool_id) do update set
       program = excluded.program,
       args = excluded.args,
       selectors = excluded.selectors,
+      services = excluded.services,
       enabled = excluded.enabled,
       updated_at = excluded.updated_at
   `;
@@ -135,7 +140,7 @@ export async function setRepositoryToolCommand(input: {
 export async function listRepositoryToolCommands(repositoryId: string): Promise<RepositoryToolCommand[]> {
   const sql = await getSql();
   const rows = (await sql`
-    select repository_id, tool_id, program, args, selectors, enabled
+    select repository_id, tool_id, program, args, selectors, services, enabled
     from repository_tool_commands
     where repository_id = ${repositoryId}
     order by tool_id
@@ -146,6 +151,7 @@ export async function listRepositoryToolCommands(repositoryId: string): Promise<
     program: row.program,
     args: parseArgs(row.args, `repository_tool_commands ${repositoryId}/${row.tool_id}`),
     selectors: parseSelectors(row.selectors, `repository_tool_commands ${repositoryId}/${row.tool_id}`),
+    services: parseArgs(row.services, `repository_tool_commands ${repositoryId}/${row.tool_id}`) as CheckService[],
     enabled: Boolean(row.enabled),
   }));
 }

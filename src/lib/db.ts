@@ -94,6 +94,9 @@ function createNeonSql(): Promise<Sql> {
     types.setTypeParser(OID_DATE, identity);
     types.setTypeParser(OID_INTERVAL, identity);
     const pool = new Pool({ connectionString: databaseUrl });
+    // Without a listener, a database that restarts ends this process: an idle
+    // connection that breaks is an "error" event. The next query opens a new one.
+    pool.on("error", (error) => console.error(`[db] a connection was lost: ${error.message}`));
     return toSql(async <T>(text: string, params: unknown[]) => {
       const res = await pool.query(text, params);
       return res.rows as T[];

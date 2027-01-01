@@ -6,6 +6,8 @@ import { loadMessage, loadToolExecutionsForRun } from "./store.ts";
 type Row = Record<string, unknown>;
 
 const LEASE_SECONDS = 30;
+/** Longer than a model call with its repeats may take. Only matters when a process dies. */
+const HOLD_SECONDS = 30 * 60;
 
 function mapSession(r: Row): AgentSession {
   const json = <T>(value: unknown) => JSON.parse(String(value)) as T;
@@ -21,12 +23,14 @@ function mapSession(r: Row): AgentSession {
     baseCommit: text(r.base_commit),
     startedBy: String(r.started_by),
     strategy: String(r.strategy) as AgentSession["strategy"],
+    priority: Number(r.priority),
     limits: json(r.limits),
     missionLimits: json(r.mission_limits),
     plan: json(r.plan),
     compactedBefore: Number(r.compacted_before),
     rejectedCompletions: Number(r.rejected_completions),
     waiting: Boolean(r.waiting),
+    forgotten: r.forgotten_at != null,
     result: r.result == null ? null : json(r.result),
   };
 }
@@ -71,8 +75,8 @@ const COLUMNS = {
 export const sqlAgentSessionStore: AgentSessionStore = {
   async insert(s) {
     const sql = await getSql();
-    await sql`insert into agent_sessions (run_id, company_id, mission_run_id, purpose, objective, acceptance, repository_id, base_commit, started_by, strategy, limits, mission_limits)
-      values (${s.runId}, ${s.companyId}, ${s.missionRunId}, ${s.purpose}, ${s.objective}, ${s.acceptance}, ${s.repositoryId}, ${s.baseCommit}, ${s.startedBy}, ${s.strategy}, ${JSON.stringify(s.limits)}, ${JSON.stringify(s.missionLimits)})`;
+    await sql`insert into agent_sessions (run_id, company_id, mission_run_id, purpose, objective, acceptance, repository_id, base_commit, started_by, strategy, priority, limits, mission_limits)
+      values (${s.runId}, ${s.companyId}, ${s.missionRunId}, ${s.purpose}, ${s.objective}, ${s.acceptance}, ${s.repositoryId}, ${s.baseCommit}, ${s.startedBy}, ${s.strategy}, ${s.priority}, ${JSON.stringify(s.limits)}, ${JSON.stringify(s.missionLimits)})`;
   },
   async load(runId) {
     const sql = await getSql();
@@ -111,6 +115,15 @@ export const sqlAgentSessionStore: AgentSessionStore = {
     await sql`insert into model_calls (id, run_id, mission_run_id, company_id, provider, model, outcome, input_tokens, cached_tokens, output_tokens, cost_micro_usd, duration_ms)
       values (${newId("mcall")}, ${s.runId}, ${s.missionRunId}, ${s.companyId}, ${a.provider}, ${a.model}, ${a.outcome}, ${a.usage.inputTokens}, ${a.usage.cachedTokens}, ${a.usage.outputTokens}, ${a.usage.costMicroUsd}, ${Math.round(a.durationMs)})`;
   },
+  async holdBudget(runId, cost, tokens) {
+    const sql = await getSql();
+    const rows = await sql<{ held: boolean }>`select hold_model_budget(${runId}, ${Math.ceil(cost)}, ${Math.ceil(tokens)}, ${HOLD_SECONDS}) as held`;
+    return rows[0].held;
+  },
+  async releaseBudget(runId) {
+    const sql = await getSql();
+    await sql`delete from model_holds where run_id = ${runId}`;
+  },
   usage: (runId) => usageBy("run_id", runId),
   missionUsage: (missionRunId) => usageBy("mission_run_id", missionRunId),
   async undigestedMessages(run) {
@@ -128,31 +141,11 @@ export const sqlAgentSessionStore: AgentSessionStore = {
 
 /* --- Leases: one driver for one run -------------------------------------- */
 
-/** Runs that a driver could move on now. A waiting one needs news:
- *  a message, a request to stop, or none of its tasks still being worked on. A
- *  task that went well (RESULT, NORMAL) is no news while others are going on. */
-const DRIVABLE = `r.state in ('QUEUED', 'PREPARING', 'RESOLVING_CONTEXT', 'PLANNING', 'EXECUTING', 'VALIDATING')
-  and a.status <> 'unavailable'
-  and (not s.waiting
-    or exists (select 1 from runtime_messages m where m.recipient_id = r.agent_id and m.delivery_state in ('QUEUED', 'DELIVERED') and (m.agent_run_id is null or m.agent_run_id = r.id)
-      and not (m.type = 'RESULT' and m.priority = 'NORMAL'))
-    or exists (select 1 from runtime_control_requests c where c.run_id = r.id and c.status = 'PENDING')
-    or not exists (select 1 from mission_tasks t where t.coordinator_run_id = r.id and t.state in ('PENDING', 'RUNNING')))`;
-
 /** Takes the next run that may move. No company gets more than `perCompany`
  *  drivers at once, so one cannot starve the others. */
 export async function claimNextRun(token: string, perCompany: number): Promise<string | null> {
   const sql = await getSql();
-  const rows = await sql.query<{ run_id: string }>(
-    `update agent_sessions set lease_token = $1, lease_until = now() + interval '${LEASE_SECONDS} seconds'
-     where run_id = (
-       select s.run_id from agent_sessions s join agent_runs r on r.id = s.run_id join agents a on a.id = r.agent_id
-       where (s.lease_until is null or s.lease_until < now()) and ${DRIVABLE}
-         and (select count(*) from agent_sessions o where o.company_id = s.company_id and o.lease_until > now()) < $2
-       order by s.updated_at limit 1 for update of s skip locked)
-     returning run_id`,
-    [token, perCompany],
-  );
+  const rows = await sql<{ run_id: string | null }>`select claim_agent_run(${token}, ${perCompany}, ${LEASE_SECONDS}) as run_id`;
   return rows[0]?.run_id ?? null;
 }
 

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { getSql } from "@/lib/db";
 import { newId } from "../domain/ids.ts";
 import type { Json } from "../domain/types.ts";
-import type { ExecutionKind, ExecutionRuntimePort, GitBranchCreateOutput, GitDiffOutput, GitStatusOutput } from "../ports/execution-runtime.ts";
+import type { ExecutionKind, ExecutionRuntimePort, GitBranchCreateOutput, GitBranchReadOutput, GitDiffOutput, GitStatusOutput } from "../ports/execution-runtime.ts";
 import {
   canTransitionPatchStatus,
   createPatchArtifact,
@@ -145,6 +145,11 @@ export class WorkspaceManager {
     return (await loadDelivery(patchId))!;
   }
 
+  /** The commit of a delivered patch, in parts. */
+  async branchCommit(repositoryId: string, branch: string, commit: string): Promise<GitBranchReadOutput> {
+    return this.run((await this.repository(repositoryId)).workspaceId, "git.branch.read", { branch, commit });
+  }
+
   /** What a file of the run's worktree holds now, by its hash. */
   async fileHash(runId: string, path: string): Promise<string | null> {
     const workspace = await this.rows.loadWorkspaceForRun(runId);
@@ -240,7 +245,7 @@ export interface Delivery {
   commit: string | null;
   staleHead: string | null;
   conflict: string | null;
-  /** Title and text for a pull request, which a person opens. */
+  /** Title and text for the commit and the pull request. */
   title: string;
   body: string;
 }

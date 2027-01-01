@@ -332,6 +332,7 @@ describe("Slice 12 — capability registry over real gRPC", () => {
       "git.diff",
       "git.patch.validate",
       "git.worktree.reconcile",
+      "git.branch.read",
       "code.query",
     ];
     const effectful = health.capabilities.filter(
@@ -353,6 +354,7 @@ describe("Slice 12 — capability registry over real gRPC", () => {
       "git.worktree.create",
       "git.worktree.remove",
       "git.worktree.reconcile",
+      "git.branch.read",
       "git.status",
       "git.diff",
       "git.patch.validate",
