@@ -27,6 +27,24 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::capabilities::IdempotencyClass;
 use crate::checkpoint::{self, Checkpointer};
 
+/// Makes the file if need be, and lets nobody else on this machine read it: it
+/// holds what programs printed and what files say. SQLite gives the files it
+/// keeps beside it the same permissions.
+pub fn only_for_us(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut options = std::fs::OpenOptions::new();
+    options.append(true).create(true).mode(0o600).open(path)?;
+    for end in ["", "-wal", "-shm"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(end);
+        match std::fs::set_permissions(&name, std::fs::Permissions::from_mode(0o600)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Terminal + non-terminal record states (§14). Deliberately small: no
 /// secondary state machine beyond what the execution outcome already needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -338,6 +356,9 @@ impl SqliteExecutionStore {
         runtime_instance_id: impl Into<String>,
         durability: Durability,
     ) -> Result<Self, StoreError> {
+        only_for_us(path).map_err(|e| {
+            StoreError::Unavailable(format!("cannot protect {}: {e}", path.display()))
+        })?;
         let conn = Connection::open(path)
             .map_err(|e| StoreError::Unavailable(format!("cannot open {}: {e}", path.display())))?;
         Self::init_with(conn, runtime_instance_id, durability)
@@ -671,6 +692,12 @@ mod tests {
             conn.query_row("pragma synchronous", [], |r| r.get(0))
                 .unwrap()
         };
+        for end in ["", "-wal", "-shm"] {
+            use std::os::unix::fs::PermissionsExt;
+            let file = dir.path().join(format!("s.sqlite3{end}"));
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", file.display());
+        }
         let (normal, full) = (1, 2);
         store
             .claim("p", "c", "f", 1, IdempotencyClass::Pure)

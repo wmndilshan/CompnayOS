@@ -113,6 +113,24 @@ describe("an agent's terminal", () => {
     assert.equal((await tool.execute(context, { session: "term_1", text: "x" })).error?.code, "TERMINAL_CLOSED");
   });
 
+  it("does not take the echo of a command for its answer, and says when something still runs", async () => {
+    const b = bench();
+    const say = (after: number, text: string) => setTimeout(() => b.output.push(bytes(text), 0), after);
+    b.deps.type = async (_, input) => {
+      const typed = textOf(input.data!);
+      b.typed.push(typed);
+      if (typed === "slow\r") (say(0, "slow\r\n"), say(700, "done\r\n$ "));
+      else if (typed === "ask\r") say(0, "ask\r\nName? ");
+      else say(0, typed);
+      return true;
+    };
+    const tool = createWorkbenchToolRegistry(b.deps).getAdapter("terminal.exec")!;
+    assert.equal((await tool.execute(context, { text: "slow", key: "enter" })).output, "Terminal term_1\nslow\ndone\n$ ");
+    assert.equal((await tool.execute(context, { session: "term_1", text: "slow", key: "enter" })).output, "Terminal term_1\nslow\ndone\n$ ");
+    assert.match(String((await tool.execute(context, { session: "term_1", text: "ask", key: "enter", waitMs: 600 })).output), /Name\? \n\[No prompt/);
+    assert.match(String((await tool.execute(context, { session: "term_1", text: "Ann" })).output), /Ann\n\[Typed but not sent/);
+  });
+
   it("is refused without the repository's permission, in another run and in a person's terminal", async () => {
     assert.equal((await createWorkbenchToolRegistry(bench(false).deps).getAdapter("terminal.exec")!.execute(context, {})).error?.code, "TOOL_NOT_CONFIGURED");
     const tool = createWorkbenchToolRegistry(bench().deps).getAdapter("terminal.exec")!;

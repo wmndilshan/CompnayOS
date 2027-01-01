@@ -572,6 +572,13 @@ repository's own `.venv`, which the worktree can read and never write; nothing i
 installed for it. The interpreter is the one found when the worker started, not the
 one in `.venv`, so both must be the same Python version. Bash stays scripts only.
 
+**Programs that wait for nothing.** A test that leaves a connection open never ends, and
+would cost its whole time limit. A program of a check that prints nothing and uses less
+than 2% of a core for 60 seconds is stopped, with everything it started. The result is
+`TIMED_OUT`, says so, and keeps the output, as every time limit now does. Terminals and
+services may wait as long as they like. A check that really sleeps for a minute without a
+word is stopped too; it can print something.
+
 ### 5.10 Terminals and `environment.prepare`
 
 **Terminals** are `process.exec` with the program `shell`, the `TERMINAL` profile and a

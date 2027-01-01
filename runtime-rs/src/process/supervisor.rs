@@ -126,8 +126,8 @@ impl std::fmt::Display for SpawnFailed {
 
 /// A check that does nothing for so long waits for something that will not come,
 /// such as a connection a failed test left open. Its whole time limit would be
-/// lost. Longer than any silence an installation is allowed.
-const STALLED_AFTER: Duration = Duration::from_secs(90);
+/// lost. Longer than tests usually wait for something before they give up.
+const STALLED_AFTER: Duration = Duration::from_secs(60);
 /// Cores: below this, servers that only wait for work count as doing nothing.
 const STALLED_BELOW: f64 = 0.02;
 

@@ -482,7 +482,7 @@ async function perform({ task, id }: (typeof jobs)[number]) {
   clearInterval(deciding);
   const work = await lab.must("getRunWork", { id: runId });
   const runs = [runId, ...work.tasks.map((t: any) => t.runId).filter(Boolean)];
-  const tools = (await Promise.all(runs.map((r) => lab.must("getAgentRun", { id: r })))).flatMap((r) => r.toolExecutions.map((e: any) => ({ runId: r.run.id, toolId: e.toolId, state: e.state, input: JSON.stringify(e.input), failure: e.failureCode ?? null })));
+  const tools = (await Promise.all(runs.map((r) => lab.must("getAgentRun", { id: r })))).flatMap((r) => r.toolExecutions.map((e: any) => ({ runId: r.run.id, toolId: e.toolId, state: e.state, input: JSON.stringify(e.input), failure: e.failureCode ?? null, from: e.createdAt, to: e.updatedAt })));
   const patch = work.patches.find((p: any) => p.id === work.session.result?.patchId) ?? null;
   const copy = join(WORK, `judge-${id}`);
   mkdirSync(copy);
@@ -520,6 +520,8 @@ async function perform({ task, id }: (typeof jobs)[number]) {
     verification: work.session.result?.verification ?? null, rejectedCompletions: work.session.rejectedCompletions, models: work.models,
     toolCounts: Object.fromEntries([...new Set(tools.map((t) => t.toolId))].map((id) => [id, tools.filter((t) => t.toolId === id).length])),
     failedTools: tools.filter((t) => t.state !== "SUCCEEDED").map((t) => `${t.toolId} ${t.state} ${t.failure ?? ""}`.trim()),
+    // Where the time of a mission goes: who did what, in seconds from its start.
+    timeline: tools.map((t) => [t.runId, t.toolId, ...[t.from, t.to].map((x) => Math.round((Date.parse(x) - at) / 100) / 10)]),
     repeatedReads: reads.length - new Set(reads.map((t) => `${t.runId}${t.toolId}${t.input}`)).size, reads: reads.length,
     patch: patch && existsSync(join(WORK, `${id}.patch`)) ? readFileSync(join(WORK, `${id}.patch`), "utf8") : null,
     approvals: tools.filter((t) => t.toolId === "file.delete" && t.state === "SUCCEEDED").length,

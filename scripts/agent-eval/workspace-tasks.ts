@@ -602,7 +602,9 @@ def play(*steps):
             cooked = True
             try: cooked = bool(termios.tcgetattr(fd)[3] & termios.ICANON and termios.tcgetattr(fd)[3] & termios.ECHO)
             except termios.error: pass
-            return os.waitstatus_to_exitcode(status), json.load(open("config.json")) if os.path.exists("config.json") else None, cooked, seen
+            code = os.waitstatus_to_exitcode(status)
+            # A shell shows 130 for both: exit(130), and an end by SIGINT itself.
+            return 130 if code == -signal.SIGINT else code, json.load(open("config.json")) if os.path.exists("config.json") else None, cooked, seen
     os.kill(pid, signal.SIGKILL); raise SystemExit(f"it did not end: {seen[-400:]!r}")
 def same(got, code, config):
     assert got[:3] == (code, config, True), got
