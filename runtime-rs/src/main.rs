@@ -9,9 +9,10 @@
 //!
 //! ## Environment (§26)
 //!
-//! The runtime reads exactly three variables and nothing else:
+//! The runtime reads exactly these variables and nothing else:
 //!
 //!   EXECUTION_RUNTIME_ADDR       listen address (default 127.0.0.1:50151)
+//!   EXECUTION_RUNTIME_TOKEN      what callers must present — see auth.rs
 //!   EXECUTION_RUNTIME_WORKSPACES `id=/abs/path` pairs, comma-separated
 //!   EXECUTION_RUNTIME_MAX_CONCURRENCY  permit count (default 8)
 //!   EXECUTION_RUNTIME_STORE      path to the durable execution-record DB
@@ -36,7 +37,9 @@
 //! explicit allowlist — nothing is inherited implicitly, and a subprocess is
 //! built up from `env_clear()` rather than from this process's environment.
 
+mod auth;
 mod capabilities;
+mod checkpoint;
 mod errors;
 mod execution;
 mod fingerprint;
@@ -67,6 +70,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let addr = std::env::var("EXECUTION_RUNTIME_ADDR").unwrap_or_else(|_| DEFAULT_ADDR.to_string());
+    let addr: std::net::SocketAddr = addr.parse()?;
+    let authenticator = auth::establish(addr)?;
     let capacity = std::env::var("EXECUTION_RUNTIME_MAX_CONCURRENCY")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -156,9 +161,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(true);
     let process_policy = if process_exec_enabled {
         let path_var = std::env::var("PATH").unwrap_or_default();
-        let policy = process::policy::ProcessPolicy::production(&path_var)?;
+        let policy = process::policy::ProcessPolicy::with_interpreters(
+            &path_var,
+            &std::env::var("EXECUTION_RUNTIME_SCRIPT_INTERPRETERS").unwrap_or_default(),
+        )?;
         tracing::info!(
             aliases = ?policy.aliases(),
+            script_interpreters = ?policy.script_interpreters(),
             allowed_environment = ?policy.allowed_environment_names(),
             "process.exec executable allowlist resolved at startup"
         );
@@ -172,7 +181,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // rather than inside the Engine means a duplicate id or a malformed
     // descriptor is a startup FAILURE with a readable message — the runtime
     // never comes up half-configured and discovers the problem on a request.
-    let registry = std::sync::Arc::new(capabilities::registry::build(process_policy)?);
+    #[cfg(target_os = "linux")]
+    let execution = {
+        let have = sandbox::linux::LinuxSandboxBackend::shared().capabilities();
+        serde_json::json!({
+            "programs": process_policy.as_ref().map(|p| p.aliases()).unwrap_or_default(),
+            "scriptInterpreters": process_policy.as_ref().map(|p| p.script_interpreters()).unwrap_or_default(),
+            "network": "denied",
+            "enforced": {
+                "filesystem": have.filesystem_isolation, "network": have.network_isolation,
+                "memory": have.memory_limit, "processes": have.process_limit, "cpu": have.cpu_limit,
+            },
+        })
+    };
+    #[cfg(target_os = "linux")]
+    let compilers = {
+        let roots = workspaces.ids().into_iter();
+        let roots = roots.filter_map(|id| workspaces.root(&id).map(PathBuf::from));
+        start_compilers(process_policy.as_deref(), &store_path, roots.collect())
+    };
+    let registry = capabilities::registry::build(process_policy)?;
+    // The index is a cache, so failing to open it costs code.query and nothing
+    // else; Health then reports the capability as absent.
+    #[cfg(target_os = "linux")]
+    let registry = if read_only {
+        registry
+    } else {
+        // Without a model, search by words still works.
+        let embedder = std::env::var_os("EXECUTION_RUNTIME_EMBEDDINGS")
+            .filter(|folder| !folder.is_empty())
+            .and_then(|folder| {
+                capabilities::code::embed::Embedder::load(folder.as_ref())
+                    .map_err(|error| tracing::warn!(%error, "search by meaning is off"))
+                    .ok()
+            });
+        match capabilities::code::index::CodeIndex::open_with(
+            &store_path.with_file_name("code-index.sqlite3"),
+            capabilities::code::watch::Budget::of_this_host(),
+            embedder,
+        ) {
+            Ok(index) => registry
+                .register(std::sync::Arc::new(capabilities::code::CodeQuery::new(
+                    index, execution, compilers,
+                )))
+                .map_err(|(_, error)| error)?,
+            Err(error) => {
+                tracing::warn!(%error, "code.query is not registered");
+                registry
+            }
+        }
+    };
+    let registry = std::sync::Arc::new(registry);
     if registry.is_empty() {
         return Err("capability registry is empty: this runtime can execute nothing".into());
     }
@@ -199,6 +258,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
      * startup log is what tells an operator which of those they are running. */
     let sandbox_support = sandbox::detect();
     let sandbox_capabilities = sandbox_support.capabilities;
+    capabilities::process_exec::remove_orphaned_folders(&std::env::temp_dir());
 
     // Reclaim cgroups a PREVIOUS worker left behind by dying without running
     // its destructors. `Drop` covers every ordinary path but cannot survive
@@ -214,6 +274,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "reclaimed sandbox cgroups orphaned by a previous worker"
             );
         }
+    }
+    if !(sandbox_capabilities.memory_limit && sandbox_capabilities.process_limit) {
+        tracing::warn!(
+            "memory and process limits are NOT available: process.exec and every git.* \
+             capability will refuse. On a desktop or login session, install \
+             companyos-sandbox.service (docs/sandbox-security.md §13b)"
+        );
     }
     if sandbox_capabilities.supports_hard_isolation() {
         tracing::info!(
@@ -247,6 +314,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "execution runtime starting"
     );
 
+    if !read_only {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            let mut hourly = tokio::time::interval(std::time::Duration::from_secs(3600));
+            loop {
+                hourly.tick().await;
+                let store = Arc::clone(&store);
+                let expired = tokio::task::spawn_blocking(move || store.expire_old_results());
+                if let Ok(Err(error)) = expired.await {
+                    tracing::warn!(%error, "old query results were not deleted, trying again in an hour");
+                }
+            }
+        });
+    }
+
     let engine = Arc::new(Engine::new_with_registry(
         workspaces,
         capacity,
@@ -257,8 +339,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let service = ExecutionRuntimeService::new(Arc::clone(&engine));
 
     tonic::transport::Server::builder()
-        .add_service(ExecutionRuntimeServer::new(service))
-        .serve_with_shutdown(addr.parse()?, async {
+        .add_service(ExecutionRuntimeServer::with_interceptor(
+            service,
+            authenticator,
+        ))
+        .serve_with_shutdown(addr, async {
             let _ = tokio::signal::ctrl_c().await;
             tracing::info!("shutdown signal received");
         })
@@ -279,6 +364,36 @@ fn parse_workspaces(spec: String) -> Result<WorkspaceRegistry, Box<dyn std::erro
         registry.register(id.trim(), path.trim())?;
     }
     Ok(registry)
+}
+
+/// Type-aware answers need a TypeScript the operator chose, `node`, and the
+/// sandbox. Without one of them `code.query` answers from its own index.
+#[cfg(target_os = "linux")]
+fn start_compilers(
+    policy: Option<&process::policy::ProcessPolicy>,
+    store: &std::path::Path,
+    repositories: Vec<PathBuf>,
+) -> Option<capabilities::code::compiler::Compilers> {
+    let library = std::env::var("EXECUTION_RUNTIME_TYPESCRIPT").ok()?;
+    let limit = std::env::var("EXECUTION_RUNTIME_COMPILERS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(2);
+    let policy = policy?;
+    let node = policy.path_of("node")?;
+    let toolchain = sandbox::filesystem::toolchain_prefixes(&policy.executable_paths());
+    let started = capabilities::code::compiler::Compilers::new(
+        node,
+        library.as_ref(),
+        toolchain,
+        store.with_file_name("compiler-scratch"),
+        limit,
+        sandbox::linux::LinuxSandboxBackend::shared(),
+        repositories,
+    );
+    started
+        .inspect_err(|error| tracing::warn!(%error, "TypeScript answers are off"))
+        .ok()
 }
 
 #[cfg(test)]

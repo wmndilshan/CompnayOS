@@ -13,8 +13,8 @@
 //!
 //! - The user's `$HOME` as a whole. `~/.ssh`, `~/.aws`, `~/.npmrc`,
 //!   `~/.git-credentials` and `~/.config` are the exact secrets this slice
-//!   exists to protect, and the sandbox's HOME is a workspace-local directory
-//!   instead (see [`sandbox_home`]).
+//!   exists to protect, and the sandbox's HOME is a folder of its own that is
+//!   deleted with it.
 //! - `/etc` as a whole. `/etc/passwd`, `/etc/shadow`, `/etc/ssh` and every
 //!   credential a deployment drops there stay invisible. Only the handful of
 //!   files the dynamic loader and TLS stack genuinely need are granted, each
@@ -246,38 +246,6 @@ fn is_too_broad(path: &Path) -> bool {
     false
 }
 
-/// The HOME a sandboxed process is given: a directory INSIDE its own writable
-/// workspace root (§35).
-///
-/// The real `$HOME` is never granted, so a tool that writes `~/.npm` or
-/// `~/.cargo/registry` writes into the workspace instead of into the user's
-/// account — and a tool that reads `~/.ssh/id_rsa` finds nothing there at all.
-/// Because it lives under the writable root, it needs no separate grant and is
-/// removed with the workspace.
-pub fn sandbox_home(workspace_root: &Path) -> PathBuf {
-    workspace_root.join(".companyos-sandbox-home")
-}
-
-/// The TMPDIR a sandboxed process is given: also workspace-local (§34).
-///
-/// A shared `/tmp` is a cross-workspace channel — one sandbox could read
-/// another's temporary files, or plant one. A workspace-local temp directory
-/// removes that channel entirely, and it costs nothing because the workspace
-/// is already writable.
-pub fn sandbox_tmpdir(workspace_root: &Path) -> PathBuf {
-    workspace_root.join(".companyos-sandbox-tmp")
-}
-
-/// Creates the sandbox-local HOME and TMPDIR if absent.
-///
-/// Called in the parent before spawning, so a failure is a normal error rather
-/// than a dead child.
-pub fn ensure_sandbox_dirs(workspace_root: &Path) -> Result<(), std::io::Error> {
-    std::fs::create_dir_all(sandbox_home(workspace_root))?;
-    std::fs::create_dir_all(sandbox_tmpdir(workspace_root))?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,21 +344,5 @@ mod tests {
             PathBuf::from("/opt/tc/bin/npm"),
         ]);
         assert_eq!(prefixes.len(), 1);
-    }
-
-    #[test]
-    fn sandbox_home_and_tmp_live_inside_the_writable_root() {
-        let root = Path::new("/workspaces/w1");
-        assert!(sandbox_home(root).starts_with(root));
-        assert!(sandbox_tmpdir(root).starts_with(root));
-        assert_ne!(sandbox_home(root), sandbox_tmpdir(root));
-    }
-
-    #[test]
-    fn sandbox_dirs_are_really_created() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        ensure_sandbox_dirs(dir.path()).expect("create");
-        assert!(sandbox_home(dir.path()).is_dir());
-        assert!(sandbox_tmpdir(dir.path()).is_dir());
     }
 }

@@ -5,9 +5,9 @@
 //! The spec requires OS-level denial, and the difference is not academic. An
 //! application-level block (an LD_PRELOAD shim, a seccomp filter on `connect`)
 //! is defeated by a statically-linked binary, a raw `syscall` instruction, or a
-//! protocol the filter did not enumerate. A network namespace with no
-//! interfaces has nothing to connect THROUGH: there is no route, no resolver
-//! reachable, no interface to bind. TCP, UDP, DNS, ICMP and raw sockets all
+//! protocol the filter did not enumerate. A network namespace with only
+//! its own loopback has nothing to connect THROUGH: there is no route, no resolver
+//! reachable, no outside interface to bind. TCP, UDP, DNS, ICMP and raw sockets all
 //! fail identically because the kernel has no path for any of them.
 //!
 //! ## Why an unprivileged user namespace comes with it
@@ -86,15 +86,17 @@ fn identity_map_line(buf: &mut [u8; 32], id: u32) -> usize {
     len + 3
 }
 
-/// Enters a fresh, empty network namespace. Irreversible for this process.
+/// Enters a fresh, empty network namespace, and puts this process's future
+/// children in a fresh PID namespace (see [`super::pidns`]). Irreversible.
 ///
 /// # Safety and context
 ///
 /// Runs in a forked child before `exec`. Every call is a raw syscall.
 ///
 /// Order matters and is enforced by the kernel:
-/// 1. `unshare(CLONE_NEWUSER | CLONE_NEWNET)` — the user namespace must be
-///    created in the same call or earlier, or NEWNET is denied.
+/// 1. `unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWPID)` — the user
+///    namespace must be created in the same call or earlier, or the others are
+///    denied.
 /// 2. `setgroups: deny` — the kernel refuses `gid_map` from an unprivileged
 ///    process otherwise, since dropping supplementary groups could ELEVATE
 ///    access to a group-denied file.
@@ -102,8 +104,18 @@ fn identity_map_line(buf: &mut [u8; 32], id: u32) -> usize {
 ///    an unmapped ("nobody") id, and many operations fail confusingly.
 ///
 /// Returns a raw errno; the caller MUST propagate it so the exec never happens.
-pub fn enter_isolated_network_namespace(uid: u32, gid: u32) -> Result<(), i32> {
-    let rc = unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) };
+///
+/// `mounts` are files or folders and the places to show them, NUL-terminated.
+pub fn enter_isolated_namespaces(
+    uid: u32,
+    gid: u32,
+    mounts: &[(Vec<u8>, Vec<u8>)],
+) -> Result<(), i32> {
+    let mut namespaces = libc::CLONE_NEWUSER | libc::CLONE_NEWNET | libc::CLONE_NEWPID;
+    if !mounts.is_empty() {
+        namespaces |= libc::CLONE_NEWNS;
+    }
+    let rc = unsafe { libc::unshare(namespaces) };
     if rc != 0 {
         return Err(unsafe { *libc::__errno_location() });
     }
@@ -119,7 +131,78 @@ pub fn enter_isolated_network_namespace(uid: u32, gid: u32) -> Result<(), i32> {
     let len = identity_map_line(&mut line, gid);
     write_raw(b"/proc/self/gid_map\0", &line[..len])?;
 
+    loopback_up()?;
+    for (source, target) in mounts {
+        mount_read_only(source, target)?;
+    }
     Ok(())
+}
+
+/// Turns on this namespace's own `lo`, so a test suite can talk to a server it
+/// starts itself. The host's loopback is another interface in another
+/// namespace, and there is still no route to anywhere else.
+fn loopback_up() -> Result<(), i32> {
+    let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+    request.ifr_name[0] = b'l' as libc::c_char;
+    request.ifr_name[1] = b'o' as libc::c_char;
+    request.ifr_ifru.ifru_flags = (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+    let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if sock < 0 {
+        return Err(unsafe { *libc::__errno_location() });
+    }
+    let rc = unsafe { libc::ioctl(sock, libc::SIOCSIFFLAGS as _, &request) };
+    let err = unsafe { *libc::__errno_location() };
+    unsafe { libc::close(sock) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(err)
+    }
+}
+
+/// Shows `source` at `target`, read-only, in this process's own mount
+/// namespace. Landlock, which comes after, forbids every further mount, so the
+/// program cannot undo it.
+///
+/// The read-only flag is what protects the source: Landlock looks at the path a
+/// file is reached by, and this one lies in the writable worktree.
+fn mount_read_only(source: &[u8], target: &[u8]) -> Result<(), i32> {
+    let call = |from: *const u8, to: *const u8, flags: libc::c_ulong| {
+        let rc = unsafe {
+            libc::mount(
+                from.cast(),
+                to.cast(),
+                std::ptr::null(),
+                flags,
+                std::ptr::null(),
+            )
+        };
+        match rc {
+            0 => Ok(()),
+            _ => Err(unsafe { *libc::__errno_location() }),
+        }
+    };
+    let root = c"/".as_ptr().cast();
+    call(std::ptr::null(), root, libc::MS_REC | libc::MS_PRIVATE)?;
+    call(source.as_ptr(), target.as_ptr(), libc::MS_BIND)?;
+    // Flags of the file system below may not be dropped by an ordinary user.
+    let mut below: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(target.as_ptr().cast(), &mut below) } != 0 {
+        return Err(unsafe { *libc::__errno_location() });
+    }
+    let mut flags = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID;
+    for (set, keep) in [
+        (libc::ST_NODEV, libc::MS_NODEV),
+        (libc::ST_NOEXEC, libc::MS_NOEXEC),
+        (libc::ST_NOATIME, libc::MS_NOATIME),
+        (libc::ST_NODIRATIME, libc::MS_NODIRATIME),
+        (libc::ST_RELATIME, libc::MS_RELATIME),
+    ] {
+        if below.f_flag & set != 0 {
+            flags |= keep;
+        }
+    }
+    call(std::ptr::null(), target.as_ptr(), flags)
 }
 
 /// Verifies, for real, that this host lets an unprivileged process create a
@@ -140,10 +223,10 @@ pub fn probe_network_isolation() -> bool {
     }
     if pid == 0 {
         // Child. Exit code says whether isolation really took effect.
-        if enter_isolated_network_namespace(uid, gid).is_err() {
+        if enter_isolated_namespaces(uid, gid, &[]).is_err() {
             unsafe { libc::_exit(10) };
         }
-        // A fresh netns has exactly `lo`, DOWN, with no routes. Opening a
+        // A fresh netns has exactly its own `lo` and no routes. Opening a
         // socket must succeed (the syscall is legal) while connecting must
         // not — but the decisive, allocation-free check is that no route
         // exists, which we establish by attempting a real connect to a real

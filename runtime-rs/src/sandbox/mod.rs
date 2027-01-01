@@ -36,6 +36,7 @@
 //! and the full threat model.
 
 pub mod detect;
+pub mod disk;
 pub mod filesystem;
 
 /// The adversarial matrix: real hostile processes, real kernel denials.
@@ -65,6 +66,7 @@ pub mod isolation;
 pub mod landlock;
 pub mod linux;
 pub mod network;
+pub mod pidns;
 pub mod policy;
 pub mod resources;
 /// Compile-safe backend boundaries for platforms this runtime does not isolate

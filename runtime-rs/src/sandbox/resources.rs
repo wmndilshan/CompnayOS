@@ -31,14 +31,14 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 
 use super::types::SandboxError;
 
-/// Name of the dedicated systemd slice sandbox leaves are created under, kept
-/// separate from `app.slice` (see `isolated_slice_parent` below for why).
-const SANDBOX_SLICE_NAME: &str = "companyos-sandbox";
+/// The installed unit's cgroup, relative to `user@<uid>.service`
+/// (`runtime-rs/systemd/companyos-sandbox.service`).
+const SANDBOX_UNIT_CGROUP: &str =
+    "companyos.slice/companyos-sandbox.slice/companyos-sandbox.service";
 
 /// Where this process's own cgroup lives, parsed from `/proc/self/cgroup`.
 ///
@@ -61,171 +61,34 @@ fn current_cgroup_path() -> Result<PathBuf, io::Error> {
 
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
-/// Creates (or reuses) a dedicated `companyos-sandbox.slice`, isolated from
-/// whatever scope this worker process happens to be running under.
+/// The persistent, delegated sandbox subtree, when its unit is running.
 ///
-/// ## Why this exists — a real desktop-session incident
+/// Found by path rather than through `systemd-run`: a worker started without
+/// the session's D-Bus variables could not reach systemd, and silently fell
+/// back to `app.slice` — next to the user's own desktop applications.
 ///
-/// The walk-up approach below (`find_delegated_parent`) finds the nearest
-/// ancestor that delegates `memory`/`pids`, which on an interactive Linux
-/// desktop is typically `app.slice` — the SAME parent every GUI application's
-/// own systemd scope lives under (a terminal, a browser tab, the desktop
-/// shell itself). A sandbox leaf created there is a *sibling* of the user's
-/// own live session scopes, not an isolated subtree.
-///
-/// This was not theoretical: running this runtime's own destructive pids-
-/// exhaustion adversarial tests from an interactive desktop session caused
-/// `systemd-logind` to repeatedly terminate the login session mid-test
-/// (`Session N logged out` in the journal, immediately following a fork-bomb
-/// test run) — a real, reproduced, three-times-repeated incident, not a
-/// hypothetical. A memory bomb in the same failure mode risks the same
-/// collateral damage to unrelated processes sharing `app.slice`.
-///
-/// The fix is to give the sandbox its own slice, a sibling of `app.slice`
-/// directly under the delegated `user@<uid>.service`, via a real transient
-/// systemd scope (`systemd-run --user --scope --slice=companyos-sandbox`).
-/// Verified on this host: `--slice=<bare-name>` (no path separator — a
-/// slashed value nests slices unexpectedly) produces
-/// `user@<uid>.service/companyos-sandbox.slice/<scope>`, structurally
-/// separate from `app.slice`, with `memory pids` enabled in its
-/// `cgroup.subtree_control` exactly like every other delegated slice.
-///
-/// This is additive to, not a replacement for, the walk-up path: a host
-/// without systemd (a container without an init, some CI environments) has no
-/// `systemd-run` to call, and the walk-up remains the correct fallback there.
-fn isolated_slice_parent() -> Option<PathBuf> {
-    // Probed ONCE per process, and the answer cached.
-    //
-    // ## Why caching is a correctness requirement, not an optimisation
-    //
-    // This was the root cause of a real, reproduced defect. Each
-    // `systemd-run` invocation makes systemd re-reconcile the
-    // `companyos-sandbox.slice` unit against its own recorded desired state,
-    // and that reconciliation REWRITES the slice's `cgroup.subtree_control`.
-    // When the slice is momentarily empty, the rewrite lands as an empty
-    // string — disabling the `memory` and `pids` controllers for the whole
-    // subtree.
-    //
-    // Measured consequence on this host: disabling and re-enabling `pids` on
-    // the parent while a leaf exists silently resets that leaf's `pids.max`
-    // from its configured value back to `max` (unlimited) and zeroes
-    // `pids.events`. So a second caller merely PROBING for the parent could
-    // disarm a first caller's already-established, already-running sandbox —
-    // a genuine loss of kernel enforcement, which surfaced in the test suite
-    // only as an occasional `pids.events == 0` reading.
-    //
-    // Probing once removes the repeated reconciliation entirely. The result
-    // cannot change while the process lives: a delegated subtree does not
-    // appear or disappear underneath a running worker.
-    static ISOLATED: OnceLock<Option<PathBuf>> = OnceLock::new();
-    ISOLATED
-        .get_or_init(|| {
-            // `systemd-run --user` talks to the session's D-Bus; a single
-            // attempt can transiently fail for reasons that have nothing to do
-            // with whether the mechanism actually works — a bounded retry
-            // distinguishes "genuinely unavailable" from "the bus was
-            // momentarily busy," rather than falling back to the unsafe
-            // walk-up path on a fluke.
-            for attempt in 0..3 {
-                if attempt > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(20 * attempt));
-                }
-                if let Some(dir) = try_isolated_slice_parent_once() {
-                    return Some(dir);
-                }
-            }
-            None
-        })
-        .clone()
-}
-
-/// One real attempt: spawn a real transient scope in the dedicated slice and
-/// read back where the kernel actually put it, exactly as `landlock`/`network`
-/// probing elsewhere in this module proves rather than infers.
-fn try_isolated_slice_parent_once() -> Option<PathBuf> {
-    let output = Command::new("systemd-run")
-        .args([
-            "--user",
-            "--scope",
-            "--quiet",
-            "--collect",
-            &format!("--slice={SANDBOX_SLICE_NAME}"),
-            // These two are what make systemd's OWN desired state for the
-            // slice include the `memory` and `pids` controllers.
-            //
-            // Without them systemd considers the slice to need no controllers
-            // and writes an empty `cgroup.subtree_control` every time it
-            // reconciles the unit — undoing this module's `+memory +pids`
-            // enable-write, and with it the `memory.max`/`pids.max` interface
-            // files every sandbox leaf depends on. Verified for real on this
-            // host: five consecutive probes WITH these properties leave
-            // `subtree_control` reading `memory pids` every time, where a
-            // single probe without them leaves it empty.
-            //
-            // This is accounting only — it asks systemd to track memory and
-            // task counts for the slice, which is precisely what causes the
-            // controllers to be enabled. It sets no limit of its own; every
-            // real limit is still written by `SandboxCgroup::create` into the
-            // per-execution leaf.
-            "-p",
-            "MemoryAccounting=yes",
-            "-p",
-            "TasksAccounting=yes",
-            "--",
-            "cat",
-            "/proc/self/cgroup",
-        ])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let content = String::from_utf8(output.stdout).ok()?;
-    let rest = content.trim().strip_prefix("0::")?;
-    let rel = rest.trim_start_matches('/');
-    let scope_path = Path::new(CGROUP_ROOT).join(rel);
-    // The scope itself is transient and gone by the time this returns (that's
-    // `--collect`'s job); its PARENT slice is what persists and is where real
-    // sandbox leaves get created.
-    let slice_dir = scope_path.parent()?.to_path_buf();
-    if !probe_writable(&slice_dir) {
-        return None;
-    }
-
-    // A freshly created slice's OWN `cgroup.subtree_control` starts empty:
-    // `cgroup.controllers` reports which controllers the KERNEL could apply
-    // here, but a child only gets real `memory.max`/`pids.max` interface files
-    // once this slice explicitly opts its children in. systemd enables
-    // controllers for the scopes it manages directly, but does not proactively
-    // enable them on a slice it merely created on request — that opt-in is
-    // this runtime's own responsibility, once, idempotently. Verified for real
-    // on this host: writing `+memory +pids` here (this uid owns the file,
-    // since the slice itself lives inside the delegated `user@<uid>.service`
-    // subtree) is what turns "the leaf directory exists" into "the leaf
-    // directory's memory.max/pids.max writes actually succeed" — without it,
-    // every real limit write in `SandboxCgroup::create` fails with EACCES.
-    let already_enabled = enabled_controllers(&slice_dir);
-    if !already_enabled.iter().any(|c| c == "memory")
-        || !already_enabled.iter().any(|c| c == "pids")
-    {
-        let _ = fs::write(slice_dir.join("cgroup.subtree_control"), b"+memory +pids");
-    }
-
-    let controllers = enabled_controllers(&slice_dir);
-    let has_limits = controllers.iter().any(|c| c == "memory" || c == "pids");
-    has_limits.then_some(slice_dir)
+/// The unit declares `Delegate=`, so systemd never rewrites
+/// `cgroup.subtree_control` here and a live sandbox cannot lose its limits.
+fn sandbox_unit_parent() -> Option<PathBuf> {
+    let uid = unsafe { libc::getuid() };
+    let dir = Path::new(CGROUP_ROOT)
+        .join(format!("user.slice/user-{uid}.slice/user@{uid}.service"))
+        .join(SANDBOX_UNIT_CGROUP);
+    let controllers = enabled_controllers(&dir);
+    let usable = ["memory", "pids"]
+        .iter()
+        .all(|c| controllers.iter().any(|have| have == c))
+        && probe_writable(&dir);
+    usable.then_some(dir)
 }
 
 /// Finds a directory under which this uid may create leaf cgroups that
 /// actually carry the `memory` and `pids` controllers.
 ///
-/// Prefers `isolated_slice_parent` (a dedicated slice, never a sibling of the
-/// caller's own live session scopes). Falls back to walking UP from this
-/// process's own cgroup only when systemd is unavailable, because the
-/// delegation boundary is wherever systemd handed ownership to this uid
-/// (typically `user@<uid>.service`) and the worker may be started anywhere
-/// beneath it — a login shell scope, a service, or a desktop terminal's own
-/// app scope.
+/// Prefers [`sandbox_unit_parent`]. Otherwise walks UP from this process's own
+/// cgroup — but only outside `user.slice` (a container, a system service).
+/// Inside a login session the walk would end at `app.slice`, making sandboxes
+/// siblings of the user's applications, so it refuses instead.
 ///
 /// ## Why "writable" is not sufficient, and this walk keeps going
 ///
@@ -247,12 +110,26 @@ fn try_isolated_slice_parent_once() -> Option<PathBuf> {
 /// So the walk continues past a writable-but-controllerless directory to the
 /// delegated ancestor that really does enable them.
 fn find_delegated_parent() -> Result<PathBuf, SandboxError> {
-    if let Some(isolated) = isolated_slice_parent() {
-        return Ok(isolated);
-    }
-
     let start = current_cgroup_path()
         .map_err(|e| SandboxError::Unavailable(format!("cgroup v2 not usable: {e}")))?;
+    if let Some(unit) = sandbox_unit_parent() {
+        if may_migrate(&start, &unit) {
+            return Ok(unit);
+        }
+        return Err(SandboxError::Unavailable(
+            "this worker was started from an SSH or console login, which the kernel does not \
+             let move processes into companyos-sandbox.service; start it with \
+             `systemd-run --user` (see docs/sandbox-security.md §13b)"
+                .to_string(),
+        ));
+    }
+    if is_login_session(&start) {
+        return Err(SandboxError::Unavailable(
+            "companyos-sandbox.service is not running; refusing to place sandboxes beside \
+             the login session's own processes (see docs/sandbox-security.md §13b)"
+                .to_string(),
+        ));
+    }
 
     // Remember the best controllerless-but-writable candidate. A host where no
     // ancestor enables controllers can still provide filesystem and network
@@ -285,6 +162,27 @@ fn find_delegated_parent() -> Result<PathBuf, SandboxError> {
                 .to_string(),
         )
     })
+}
+
+/// Whether the kernel would let this uid move a process from `from` to `to`:
+/// that takes write access to `cgroup.procs` of their nearest common ancestor.
+/// Without this check a worker in `session-N.scope` reports a working sandbox
+/// and then fails every spawn with EACCES.
+fn may_migrate(from: &Path, to: &Path) -> bool {
+    let common: PathBuf = from
+        .components()
+        .zip(to.components())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a)
+        .collect();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(common.join("cgroup.procs"))
+        .is_ok()
+}
+
+fn is_login_session(cgroup: &Path) -> bool {
+    cgroup.starts_with(Path::new(CGROUP_ROOT).join("user.slice"))
 }
 
 /// Creates and immediately removes a real child cgroup. The only honest test
@@ -506,15 +404,9 @@ impl SandboxCgroup {
         max_processes: Option<u32>,
     ) -> Result<Self, SandboxError> {
         // `parent`'s OWN `cgroup.subtree_control` must list a controller before
-        // a CHILD gets that controller's real interface files (`memory.max`,
-        // `pids.max`) at all. When `parent` is the systemd-managed sandbox
-        // slice (`isolated_slice_parent`), this is not guaranteed to be a
-        // one-time fact: systemd rewrites `subtree_control` whenever it
-        // reconciles the slice unit, and while `isolated_slice_parent` now both
-        // probes only ONCE per process and declares the accounting properties
-        // that keep the controllers in systemd's own desired state — the two
-        // changes that removed the observed failure — another process on this
-        // host may still manage the same slice.
+        // a CHILD gets that controller's interface files (`memory.max`,
+        // `pids.max`) at all. The delegated unit guarantees that; the walk-up
+        // path used in containers does not.
         //
         // So the enable-write is re-asserted here, the whole sequence is
         // retried a bounded number of times, and — crucially —
@@ -790,127 +682,44 @@ impl Drop for SandboxCgroup {
 mod tests {
     use super::*;
 
-    /// Regression test for the desktop-session-logout incident documented on
-    /// `isolated_slice_parent`: the delegated parent used for real sandbox
-    /// leaves must never be `app.slice` or any subtree of it, because that is
-    /// where the caller's own live session scopes (terminals, browser tabs,
-    /// the desktop shell) also live. A pids/memory limit hit there risks
-    /// `systemd-logind` mistaking sandbox pressure for session failure.
-    ///
-    /// This only asserts when systemd-run is actually available and the probe
-    /// succeeds (`isolated_slice_parent` returning `Some`); on a host without
-    /// systemd the walk-up fallback is exercised instead, which is covered by
-    /// the other tests in this module and is not what this test is about.
+    /// Regression test for the desktop logouts: sandboxes must never be
+    /// created beside the login session's own scopes, whatever environment the
+    /// worker was started with.
     #[test]
-    fn the_delegated_parent_is_never_app_slice_or_a_session_scope() {
-        let Some(parent) = isolated_slice_parent() else {
-            return; // no systemd-run on this host — walk-up fallback applies
-        };
-        let path_str = parent.to_string_lossy();
-        assert!(
-            !path_str.contains("app.slice"),
-            "sandbox parent {path_str} must not be under app.slice — \
-             that is where the caller's own live session scopes live"
-        );
-        assert!(
-            path_str.contains(SANDBOX_SLICE_NAME),
-            "sandbox parent {path_str} must be the dedicated {SANDBOX_SLICE_NAME}.slice"
-        );
-    }
-
-    /// Slice 16 Phase H #12, extending the crash-fix regression test above.
-    ///
-    /// The original test asserted the chosen parent is not under `app.slice`.
-    /// This broadens it to every container the live desktop session actually
-    /// uses, and — more importantly — asserts against the REAL parent that
-    /// `probe_support` hands to the backend, which is the value sandboxes are
-    /// genuinely created under. A future change that reintroduced the walk-up
-    /// path as the default would pass the narrower test and fail this one.
-    #[test]
-    fn no_sandbox_parent_is_ever_a_desktop_or_login_session_container() {
-        let Some((parent, _)) = probe_support() else {
-            return;
-        };
-        let path = parent.to_string_lossy().to_string();
-
-        // Each of these is a container the live GUI session's own scopes live
-        // in. A sandbox leaf created as their sibling is what terminated this
-        // machine's login session three times during Slice 15 testing.
-        for forbidden in [
-            "app.slice",
-            "session.slice",
-            "/session-",
-            ".scope",
-            "background.slice",
+    fn a_login_session_never_hosts_sandboxes_outside_the_dedicated_unit() {
+        for session in [
+            "user.slice/user-1000.slice/user@1000.service/app.slice/app-x.scope",
+            "user.slice/user-1000.slice/session-3.scope",
         ] {
-            assert!(
-                !path.contains(forbidden),
-                "the sandbox parent {path} must not be {forbidden} or inside it — \
-                 that is where the live desktop session's own scopes live"
-            );
+            assert!(is_login_session(&Path::new(CGROUP_ROOT).join(session)));
         }
+        assert!(!is_login_session(
+            &Path::new(CGROUP_ROOT).join("system.slice/worker.service")
+        ));
 
-        // And it must be the dedicated slice, positively, rather than merely
-        // avoiding the forbidden list by accident.
-        assert!(
-            path.contains(SANDBOX_SLICE_NAME),
-            "the sandbox parent {path} must be the dedicated {SANDBOX_SLICE_NAME} slice"
-        );
-    }
-
-    /// `find_delegated_parent` (the function every real caller uses) must
-    /// prefer the isolated slice over the walk-up path whenever both are
-    /// available, not merely offer it as an option nobody reaches.
-    #[test]
-    fn find_delegated_parent_prefers_the_isolated_slice_when_systemd_is_available() {
-        let Some(isolated) = isolated_slice_parent() else {
-            return;
-        };
-        let chosen = find_delegated_parent().expect("a delegated parent must exist on this host");
-        assert_eq!(
-            chosen, isolated,
-            "find_delegated_parent must choose the isolated slice, not fall through to the walk-up path, \
-             when the isolated slice is genuinely available"
-        );
-    }
-
-    /// Regression test for the `pids.events == 0` defect.
-    ///
-    /// The probe used to shell out to `systemd-run` on every call, and each
-    /// invocation made systemd rewrite the slice's `cgroup.subtree_control` —
-    /// disarming any sandbox leaf that already existed underneath it. Probing
-    /// exactly once per process is what removes that interference, so "the
-    /// answer is cached" is a security property here, not a performance note.
-    #[test]
-    fn the_isolated_slice_is_probed_once_and_cached() {
-        let first = isolated_slice_parent();
-        let second = isolated_slice_parent();
-        assert_eq!(
-            first, second,
-            "the isolated slice probe must be stable across calls"
-        );
-        let Some(parent) = first else {
-            return; // no systemd-run on this host
-        };
-        // The property that matters is not that the slice's `subtree_control`
-        // is durable — an EMPTY systemd slice's controller state is not, and
-        // no amount of writing from here can make it so. It is that repeated
-        // probing still yields a parent in which a real, limited leaf can be
-        // created. That is what a sandbox actually needs, and it is what used
-        // to break when every probe re-ran `systemd-run` underneath a live
-        // sandbox.
-        for _ in 0..5 {
-            let _ = isolated_slice_parent();
+        let in_session = current_cgroup_path().is_ok_and(|p| is_login_session(&p));
+        match find_delegated_parent() {
+            Ok(parent) if in_session => assert!(parent.ends_with(SANDBOX_UNIT_CGROUP)),
+            Err(e) if in_session => assert!(e.to_string().contains("companyos-sandbox.service")),
+            _ => {}
         }
-        let cg = SandboxCgroup::create(&parent, "companyos-test-after-probing", None, Some(5))
-            .expect("a limited leaf must still be creatable after repeated probing");
-        let pids = fs::read_to_string(cg.path().join("pids.max")).expect("pids.max");
-        assert_eq!(pids.trim(), "5");
     }
 
     /// A created leaf must genuinely hold its limits, and repeated probing for
     /// the parent — the exact operation that used to disarm live sandboxes —
     /// must not silently revert them.
+    #[test]
+    fn a_process_cannot_be_moved_out_of_a_console_or_ssh_login() {
+        if unsafe { libc::getuid() } == 0 {
+            return;
+        }
+        let user = Path::new(CGROUP_ROOT).join("user.slice/user-4242.slice");
+        assert!(!may_migrate(
+            &user.join("session-3.scope"),
+            &user.join("user@4242.service").join(SANDBOX_UNIT_CGROUP),
+        ));
+    }
+
     #[test]
     fn a_live_leafs_limits_survive_repeated_parent_probing() {
         let Some((parent, support)) = probe_support() else {

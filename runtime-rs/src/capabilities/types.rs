@@ -101,6 +101,8 @@ pub struct CapabilityContext {
     /// so a long traversal can also stop *cooperatively* rather than being
     /// abandoned mid-flight. It is never a capability's only timeout.
     pub deadline: std::time::Instant,
+    /// What a process writes goes here too, for live watchers.
+    pub output: Arc<crate::process::output::Feed>,
 }
 
 /// Why an execution must stop. Two genuinely different terminal outcomes, kept
@@ -379,6 +381,7 @@ pub mod test_support {
                 workspaces: Arc::new(registry),
                 cancel: CancelToken::new(),
                 deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
+                output: Default::default(),
             },
             (),
         )
@@ -439,6 +442,7 @@ mod tests {
             workspaces: Arc::new(WorkspaceRegistry::new()),
             cancel: CancelToken::new(),
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+            output: Default::default(),
         };
         assert_eq!(ctx.stop_reason(), None, "a live execution keeps going");
         ctx.cancel.cancel();
@@ -454,6 +458,7 @@ mod tests {
             workspaces: Arc::new(WorkspaceRegistry::new()),
             cancel: CancelToken::new(),
             deadline: std::time::Instant::now() - std::time::Duration::from_secs(1),
+            output: Default::default(),
         };
         assert_eq!(
             expired.stop_reason(),
@@ -474,6 +479,7 @@ mod tests {
             workspaces: Arc::new(WorkspaceRegistry::new()),
             cancel: CancelToken::new(),
             deadline: std::time::Instant::now() - std::time::Duration::from_secs(1),
+            output: Default::default(),
         };
         both.cancel.cancel();
         assert_eq!(both.stop_reason(), Some(StopReason::Cancelled));

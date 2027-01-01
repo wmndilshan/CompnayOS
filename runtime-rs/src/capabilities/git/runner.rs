@@ -231,6 +231,18 @@ impl GitRunner {
         Ok(out)
     }
 
+    /// Like [`Self::run_in_index`], for commands whose refusal is an answer.
+    pub async fn run_in_index_allowing_failure(
+        &self,
+        ctx: &CapabilityContext,
+        command: GitCommand,
+        cwd: &Path,
+        trailing: Vec<String>,
+        index: &Path,
+    ) -> Result<GitOutput, CapabilityError> {
+        self.invoke(ctx, command, cwd, &trailing, Some(index)).await
+    }
+
     /// Marks every change in the worktree intent-to-add, INSIDE a scratch
     /// index.
     ///
@@ -353,6 +365,7 @@ impl GitRunner {
             // reach if one of them were ever bypassed. Both hold at once, and
             // the Slice 14 adversarial tests still run to prove the first.
             sandbox_profile: Some(SandboxProfile::ReadOnlyAnalysis.as_str().to_string()),
+            stdin: None,
         };
 
         let approved = self.policy.approve(&spec, &root)?;
@@ -367,18 +380,7 @@ impl GitRunner {
 
         // The sandbox, established before git exists. A failure here means git
         // never runs — the same fail-closed rule as process.exec.
-        // NOTE: `ensure_sandbox_dirs` is deliberately NOT called here.
-        //
-        // For `process.exec` the sandbox's HOME and TMPDIR live inside the
-        // workspace, which is correct: the workspace is scratch space. A git
-        // root is NOT scratch space — it is a real repository or worktree whose
-        // contents are the thing being measured. Creating
-        // `.companyos-sandbox-home/` inside it would appear as an untracked
-        // directory in `git status`, would be swept into generated patches, and
-        // would change the main-checkout hash that Slice 14's protection proof
-        // compares. (It did all three, and the git suite caught it.)
-        //
-        // Git needs neither: every invocation already runs with a complete,
+        // Git gets no HOME or TMPDIR: every invocation already runs with a complete,
         // explicitly-constructed environment in which HOME is absent, and the
         // hardening config leaves it nothing to write outside its own gitdir.
         // `worktree add` / `worktree remove` write a directory that is a

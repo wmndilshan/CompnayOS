@@ -209,7 +209,12 @@ impl IsolationCapabilities {
             memory_ceiling: state(capabilities.memory_limit),
             process_ceiling: state(capabilities.process_limit),
             cpu_time: state(capabilities.cpu_limit),
-            descendant_containment: state(capabilities.process_limit),
+            // Either suffices: `cgroup.kill`, or the PID namespace that is
+            // probed and entered together with the network namespace — the
+            // kernel kills everything in it when its init dies.
+            descendant_containment: state(
+                capabilities.process_limit || capabilities.network_isolation,
+            ),
         }
     }
 }
@@ -481,11 +486,13 @@ mod tests {
                 writable_root: PathBuf::from("/w"),
                 additional_writable_roots: vec![],
                 additional_readable_roots: vec![],
+                read_only_mounts: vec![],
                 readable_paths: vec![],
             },
             network: super::super::types::NetworkPolicy::Deny,
             memory_max_bytes: memory,
             max_processes: processes,
+            disk_max_bytes: None,
         }
     }
 
@@ -862,21 +869,21 @@ mod tests {
         );
     }
 
-    /// Descendant containment on Linux comes from the cgroup, so it must track
-    /// the process-limit probe rather than being asserted independently.
+    /// With neither a cgroup nor a PID namespace only killpg is left, which a
+    /// setsid descendant escapes, so claiming containment would be false.
     #[test]
-    fn linux_descendant_containment_requires_a_real_cgroup() {
-        let without = IsolationCapabilities::from_linux(SandboxCapabilities {
-            filesystem_isolation: true,
-            network_isolation: true,
-            process_limit: false,
-            ..Default::default()
-        });
-        assert_eq!(
-            without.descendant_containment,
-            Enforcement::Unavailable,
-            "without a cgroup only killpg is available, which a setsid descendant escapes — \
-             claiming containment there would be false"
-        );
+    fn linux_descendant_containment_requires_a_cgroup_or_a_pid_namespace() {
+        let containment = |network_isolation, process_limit| {
+            IsolationCapabilities::from_linux(SandboxCapabilities {
+                filesystem_isolation: true,
+                network_isolation,
+                process_limit,
+                ..Default::default()
+            })
+            .descendant_containment
+        };
+        assert_eq!(containment(false, false), Enforcement::Unavailable);
+        assert_eq!(containment(true, false), Enforcement::Enforced);
+        assert_eq!(containment(false, true), Enforcement::Enforced);
     }
 }

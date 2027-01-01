@@ -38,6 +38,7 @@
 //! every shipped capability calls `run_sandboxed`, and a sandbox that cannot be
 //! established means the child never executes.
 
+pub mod output;
 pub mod policy;
 pub mod supervisor;
 

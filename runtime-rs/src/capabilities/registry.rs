@@ -183,6 +183,11 @@ pub fn build(
     // a property of the worker, resolved once at startup. A worker with no
     // resolvable policy registers neither, so a request naming one is refused
     // as unsupported rather than reaching a half-configured runtime.
+    // Writes files of one agent worktree, starts nothing, so it needs no policy.
+    #[cfg(target_os = "linux")]
+    let registry = registry
+        .register(Arc::new(super::code::edit::CodeEdit::new()))
+        .map_err(|(_, e)| e)?;
     let registry = match process_policy {
         Some(policy) => {
             let registry = registry
@@ -191,7 +196,7 @@ pub fn build(
                 )))
                 .map_err(|(_, e)| e)?;
 
-            // ONE runner shared by all five capabilities, so there is exactly
+            // ONE runner shared by all of them, so there is exactly
             // one git-invoking code path in the process (§55).
             let git = Arc::new(super::git::GitRunner::new(policy));
             let registry = registry
@@ -214,6 +219,11 @@ pub fn build(
                 .map_err(|(_, e)| e)?;
             let registry = registry
                 .register(Arc::new(super::git::diff::GitDiff::new(git.clone())))
+                .map_err(|(_, e)| e)?;
+            let registry = registry
+                .register(Arc::new(super::git::deliver::BranchCreate::new(
+                    git.clone(),
+                )))
                 .map_err(|(_, e)| e)?;
             registry
                 .register(Arc::new(super::git::patch::GitPatchValidate::new(git)))
@@ -310,8 +320,17 @@ mod tests {
     /// Slice 13 contributed `process.exec`; Slice 14 adds the two worktree
     /// capabilities, which genuinely write to the filesystem. The other three
     /// Git capabilities are read-only and must stay PURE.
-    const EFFECTFUL_PRODUCTION_CAPABILITIES: &[&str] =
-        &["process.exec", "git.worktree.create", "git.worktree.remove"];
+    ///
+    /// `code.edit` changes files of one agent worktree and nothing else.
+    /// `git.branch.create` adds one commit and one new `companyos/` branch to a
+    /// repository, for a patch a person approved; it cannot move a branch.
+    const EFFECTFUL_PRODUCTION_CAPABILITIES: &[&str] = &[
+        "process.exec",
+        "git.worktree.create",
+        "git.worktree.remove",
+        "git.branch.create",
+        "code.edit",
+    ];
 
     #[test]
     fn only_the_declared_capabilities_are_effectful() {

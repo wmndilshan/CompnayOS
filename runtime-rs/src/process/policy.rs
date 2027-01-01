@@ -46,6 +46,7 @@ pub const MAX_ARGS: usize = 256;
 /// Maximum bytes in any single argument.
 pub const MAX_ARG_BYTES: usize = 4 * 1024;
 /// Maximum caller-supplied environment entries.
+pub const MAX_STDIN_BYTES: usize = 256 * 1024;
 pub const MAX_ENV_ENTRIES: usize = 32;
 /// Maximum bytes in any single environment VALUE.
 pub const MAX_ENV_VALUE_BYTES: usize = 4 * 1024;
@@ -98,6 +99,9 @@ pub struct ProcessSpec {
     /// Absent means the tightest profile.
     #[serde(rename = "sandboxProfile", default)]
     pub sandbox_profile: Option<String>,
+    /// Text the program reads from stdin, which then ends. Absent means closed.
+    #[serde(default)]
+    pub stdin: Option<String>,
 }
 
 /// A spec that has passed every policy check. Constructed ONLY by
@@ -119,6 +123,7 @@ pub struct ApprovedProcess {
     pub timeout_ms: Option<u64>,
     pub stdout_limit_bytes: usize,
     pub stderr_limit_bytes: usize,
+    pub stdin: Option<String>,
 }
 
 /* --- errors (§40/§41/§84) ----------------------------------------------
@@ -242,6 +247,11 @@ impl std::error::Error for ExecutableRegistryError {}
 /// is never in the picture (§8), and allowlisting one would hand back every
 /// property that decision buys.
 pub const PRODUCTION_EXECUTABLE_ALIASES: &[&str] = &["node", "npm", "cargo", "git"];
+
+/// Interpreters an operator may add. `bash` runs under the `SCRIPT` profile only,
+/// where nothing in the workspace can be written. `python3` may also run the checks
+/// of a Python project, where it can do no more than `node` already can.
+pub const SCRIPT_INTERPRETERS: &[&str] = &["python3", "bash"];
 
 /// The read-only alias table this worker will honour.
 #[derive(Debug, Clone, Default)]
@@ -466,18 +476,38 @@ fn base_environment(registry: &ExecutableRegistry, cwd: &Path) -> BTreeMap<Strin
 #[derive(Debug, Clone)]
 pub struct ProcessPolicy {
     executables: ExecutableRegistry,
+    /// Those of `executables` that only the `SCRIPT` profile may run.
+    script_only: Vec<String>,
     allowed_env: Vec<String>,
 }
 
 impl ProcessPolicy {
     /// The policy a shipped worker uses: the production alias list resolved
     /// against the startup `PATH`, and the production environment allowlist.
+    #[cfg(test)]
     pub fn production(path_var: &str) -> Result<Self, ExecutableRegistryError> {
+        Self::with_interpreters(path_var, "")
+    }
+
+    /// The same, plus the script interpreters the operator listed (`python3,bash`).
+    pub fn with_interpreters(
+        path_var: &str,
+        interpreters: &str,
+    ) -> Result<Self, ExecutableRegistryError> {
+        let mut aliases = PRODUCTION_EXECUTABLE_ALIASES.to_vec();
+        let mut script_only = Vec::new();
+        for name in interpreters.split(',').map(str::trim) {
+            if name.is_empty() || script_only.iter().any(|s| s == name) {
+                continue;
+            }
+            let known = SCRIPT_INTERPRETERS.iter().find(|known| **known == name);
+            let known = known.ok_or(ExecutableRegistryError::InvalidAlias(name.to_string()))?;
+            aliases.push(known);
+            script_only.push(name.to_string());
+        }
         Ok(Self {
-            executables: ExecutableRegistry::resolve_from_path(
-                PRODUCTION_EXECUTABLE_ALIASES,
-                path_var,
-            )?,
+            executables: ExecutableRegistry::resolve_from_path(&aliases, path_var)?,
+            script_only,
             allowed_env: ALLOWED_ENVIRONMENT_NAMES
                 .iter()
                 .map(|s| (*s).to_string())
@@ -492,6 +522,7 @@ impl ProcessPolicy {
     pub fn with_registry(executables: ExecutableRegistry) -> Self {
         Self {
             executables,
+            script_only: Vec::new(),
             allowed_env: ALLOWED_ENVIRONMENT_NAMES
                 .iter()
                 .map(|s| (*s).to_string())
@@ -499,8 +530,20 @@ impl ProcessPolicy {
         }
     }
 
+    /// What any profile may run.
     pub fn aliases(&self) -> Vec<String> {
-        self.executables.aliases()
+        let mut all = self.executables.aliases();
+        all.retain(|a| !self.script_only.contains(a));
+        all
+    }
+
+    pub fn script_interpreters(&self) -> &[String] {
+        &self.script_only
+    }
+
+    /// Where an allowlisted program was found at startup.
+    pub fn path_of(&self, alias: &str) -> Option<PathBuf> {
+        self.executables.get(alias).map(Path::to_path_buf)
     }
 
     /// The absolute paths of every allowlisted executable. The sandbox uses
@@ -543,6 +586,23 @@ impl ProcessPolicy {
                 ))
             })?
             .to_path_buf();
+
+        let profile = spec.sandbox_profile.as_deref();
+        if self.script_only.contains(&spec.program)
+            && profile != Some("SCRIPT")
+            && !(spec.program == "python3" && profile == Some("TEST"))
+        {
+            return Err(PolicyRefusal::ExecutableNotAllowed(format!(
+                "{} may not run under this sandbox profile",
+                spec.program
+            )));
+        }
+        if let Some(text) = spec.stdin.as_ref().filter(|t| t.len() > MAX_STDIN_BYTES) {
+            return Err(PolicyRefusal::SpecBounds(format!(
+                "stdin is {} bytes, over the {MAX_STDIN_BYTES}-byte limit",
+                text.len()
+            )));
+        }
 
         /* --- argv bounds (§43) ---------------------------------------- */
         if spec.args.len() > MAX_ARGS {
@@ -652,6 +712,7 @@ impl ProcessPolicy {
             timeout_ms: spec.timeout_ms,
             stdout_limit_bytes,
             stderr_limit_bytes,
+            stdin: spec.stdin.clone(),
         })
     }
 }
@@ -682,6 +743,7 @@ mod tests {
             stdout_limit_bytes: None,
             stderr_limit_bytes: None,
             sandbox_profile: None,
+            stdin: None,
         }
     }
 
@@ -707,6 +769,48 @@ mod tests {
         assert!(!PRODUCTION_EXECUTABLE_ALIASES
             .iter()
             .any(|a| a.contains("fixture")));
+    }
+
+    #[test]
+    fn an_interpreter_is_an_operators_choice_and_runs_as_a_script_only() {
+        let path = std::env::var("PATH").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let mut bash = spec("bash");
+        bash.sandbox_profile = Some("SCRIPT".into());
+        let default = ProcessPolicy::with_interpreters(&path, "");
+        let Ok(default) = default else {
+            eprintln!("SKIPPED: the production programs are not installed");
+            return;
+        };
+        assert!(default.approve(&bash, &root).is_err());
+
+        let opted = ProcessPolicy::with_interpreters(&path, " bash,bash").unwrap();
+        assert!(opted.approve(&bash, &root).is_ok());
+        assert!(!opted.aliases().contains(&"bash".to_string()));
+        for profile in [None, Some("TEST"), Some("READ_ONLY_ANALYSIS")] {
+            bash.sandbox_profile = profile.map(String::from);
+            assert!(opted.approve(&bash, &root).is_err(), "{profile:?}");
+        }
+        assert!(ProcessPolicy::with_interpreters(&path, "perl").is_err());
+
+        if let Ok(opted) = ProcessPolicy::with_interpreters(&path, "python3") {
+            let mut python = spec("python3");
+            for (profile, allowed) in [
+                ("SCRIPT", true),
+                ("TEST", true),
+                ("READ_ONLY_ANALYSIS", false),
+            ] {
+                python.sandbox_profile = Some(profile.into());
+                assert_eq!(opted.approve(&python, &root).is_ok(), allowed, "{profile}");
+            }
+            python.sandbox_profile = Some("TEST".into());
+            assert!(default.approve(&python, &root).is_err());
+        }
+
+        let mut node = spec("node");
+        node.stdin = Some("x".repeat(MAX_STDIN_BYTES + 1));
+        assert!(default.approve(&node, &root).is_err());
     }
 
     #[test]

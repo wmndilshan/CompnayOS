@@ -153,7 +153,7 @@ impl Capability for GitPatchValidate {
 }
 
 /// Keeps a rejection reason bounded — git can emit one line per hunk.
-fn summarize(stderr: &str) -> String {
+pub(super) fn summarize(stderr: &str) -> String {
     const MAX: usize = 500;
     let trimmed = stderr.trim();
     if trimmed.len() <= MAX {

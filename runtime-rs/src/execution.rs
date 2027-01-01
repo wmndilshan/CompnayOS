@@ -16,6 +16,7 @@ use crate::capabilities::{
 };
 use crate::errors::{ErrorCode, ExecutionError};
 use crate::fingerprint::request_fingerprint;
+use crate::process::output::OutputHub;
 use crate::store::{
     ClaimOutcome, ExecutionRecord, ExecutionStore, RecordOutcome, RecordState, StoreError,
 };
@@ -99,6 +100,7 @@ pub struct Engine {
     permits: Arc<Semaphore>,
     capacity: usize,
     in_flight: Arc<Mutex<HashMap<String, CancelToken>>>,
+    pub outputs: OutputHub,
     store: Arc<dyn ExecutionStore>,
     /// The capability table this engine dispatches through (Slice 12 §8).
     /// Built once at startup, read-only thereafter — the engine never mutates
@@ -156,6 +158,7 @@ impl Engine {
             permits: Arc::new(Semaphore::new(capacity)),
             capacity,
             in_flight: Arc::new(Mutex::new(HashMap::new())),
+            outputs: OutputHub::default(),
             store,
             registry,
             instance_id: instance_id.into(),
@@ -592,6 +595,7 @@ impl Engine {
                 // for it (a capability that ignored its deadline would still
                 // be cut off).
                 deadline: Instant::now() + remaining,
+                output: self.outputs.feed(&input.execution_id),
             };
 
             // The registry lookup already succeeded in `execute`; re-fetching
@@ -709,6 +713,7 @@ impl Engine {
     ) -> Outcome {
         let capability = descriptor.id;
         self.in_flight.lock().await.remove(execution_id);
+        self.outputs.finish(execution_id);
         let duration_ms = started.elapsed().as_millis() as u64;
 
         let state = match status {
@@ -780,6 +785,7 @@ impl Engine {
         started: Instant,
     ) -> Outcome {
         self.in_flight.lock().await.remove(execution_id);
+        self.outputs.finish(execution_id);
         let duration_ms = started.elapsed().as_millis() as u64;
         tracing::warn!(
             execution_id,

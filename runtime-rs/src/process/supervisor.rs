@@ -31,8 +31,10 @@
 //! SIGTERM is genuinely killed, which is asserted against a fixture that
 //! genuinely installs `SIG_IGN`.
 
+use std::collections::VecDeque;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{killpg, Signal};
@@ -40,6 +42,7 @@ use nix::unistd::Pid;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
+use super::output::{Feed, Source};
 use super::policy::ApprovedProcess;
 use crate::capabilities::types::tokio_util_shim::CancelToken;
 
@@ -190,6 +193,19 @@ impl ProcessSupervisor {
         timeout: Duration,
         sandbox: Option<&crate::sandbox::PreparedSandbox>,
     ) -> Result<ProcessOutcome, SpawnFailed> {
+        self.run_watched(approved, cancel, timeout, sandbox, None)
+            .await
+    }
+
+    /// `run_sandboxed`, with the output also going to `live` as it arrives.
+    pub async fn run_watched(
+        &self,
+        approved: &ApprovedProcess,
+        cancel: &CancelToken,
+        timeout: Duration,
+        sandbox: Option<&crate::sandbox::PreparedSandbox>,
+        live: Option<Arc<Feed>>,
+    ) -> Result<ProcessOutcome, SpawnFailed> {
         let started = Instant::now();
 
         let mut command = Command::new(&approved.program);
@@ -204,11 +220,14 @@ impl ProcessSupervisor {
             command.env(name, value);
         }
 
-        // stdin is closed (§19). No PTY, no interactive input: a program that
+        // stdin is closed (§19), unless the spec carries text for it. No PTY, no interactive input: a program that
         // reads stdin sees immediate EOF rather than blocking forever on a
         // terminal that will never arrive. This is a real V1 constraint, and it
         // is why an interactive tool is not usable through this capability.
-        command.stdin(Stdio::null());
+        command.stdin(match approved.stdin {
+            Some(_) => Stdio::piped(),
+            None => Stdio::null(),
+        });
         command.stdout(Stdio::piped());
         command.stderr(Stdio::piped());
 
@@ -293,6 +312,14 @@ impl ProcessSupervisor {
         // setsid made the child a group leader, so pgid == pid.
         let group = Pid::from_raw(pid);
 
+        if let (Some(mut to), Some(text)) = (child.stdin.take(), approved.stdin.clone()) {
+            // On its own, since a child may write before it has read everything.
+            // Ends when the text is written or the child is gone.
+            tokio::spawn(async move {
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut to, text.as_bytes()).await;
+            });
+        }
+
         // Both pipes drained CONCURRENTLY, each in its own task (§21/§63).
         // Taking the handles moves them out of `child`, so `wait()` below does
         // not fight the readers for them.
@@ -300,8 +327,9 @@ impl ProcessSupervisor {
         let stderr_handle = child.stderr.take().expect("stderr was piped");
         let stdout_limit = approved.stdout_limit_bytes;
         let stderr_limit = approved.stderr_limit_bytes;
-        let stdout_task = tokio::spawn(async move { drain(stdout_handle, stdout_limit).await });
-        let stderr_task = tokio::spawn(async move { drain(stderr_handle, stderr_limit).await });
+        let tap = |source| live.clone().map(|feed| (feed, source));
+        let stdout_task = tokio::spawn(drain(stdout_handle, stdout_limit, tap(Source::Stdout)));
+        let stderr_task = tokio::spawn(drain(stderr_handle, stderr_limit, tap(Source::Stderr)));
 
         // Wait for the child, a cancel, or the deadline — whichever lands
         // first. Only ONE of the three arms may terminate the tree.
@@ -416,51 +444,60 @@ impl ProcessSupervisor {
     }
 }
 
+/// Marks where captured output has a hole. Part of the limit.
+const OMITTED: &str = "\n[... middle of the output omitted ...]\n";
+
 /// Reads a stream to EOF, keeping at most `limit` bytes and DISCARDING the
-/// rest (§21/§22).
+/// rest while continuing to read.
 ///
-/// The two properties that matter:
+/// Continuing to read is what prevents a deadlock: a child blocks once its pipe
+/// is full, so a reader that stopped at the limit would hang it forever.
 ///
-/// - it never stops reading early, so the child can never block on a full pipe
-///   (that is the deadlock this function exists to avoid);
-/// - the retained buffer never exceeds `limit`, so a process emitting gigabytes
-///   costs bounded memory here regardless.
+/// Of longer output the first quarter and the end are kept: compilers and test
+/// runners say what failed last.
 ///
-/// Returns `(text, total_bytes_written_by_the_child, truncated)`.
-///
-/// UTF-8 policy (§23): conversion is LOSSY. A program's output is bytes, not
-/// text, and a runtime that panicked — or refused an otherwise-successful
-/// execution — because a compiler emitted a stray 0x80 would be worse than one
-/// that substitutes U+FFFD. The substitution is deterministic and documented.
-async fn drain<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> (String, u64, bool) {
-    let mut kept: Vec<u8> = Vec::new();
+/// Returns `(text, total_bytes_written_by_the_child, truncated)`. Bytes that are
+/// not UTF-8 become U+FFFD: a compiler that emits a stray 0x80 must not fail an
+/// execution that otherwise succeeded.
+async fn drain<R: AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+    live: Option<(Arc<Feed>, Source)>,
+) -> (String, u64, bool) {
+    // Too little room for two parts: only the beginning.
+    let split = limit >= OMITTED.len() * 4;
+    let head_limit = if split { limit / 4 } else { limit };
+    let tail_limit = if split {
+        limit - head_limit - OMITTED.len()
+    } else {
+        0
+    };
+    let mut head: Vec<u8> = Vec::new();
+    // Everything after `head`, cut down to `limit - head_limit` bytes.
+    let mut rest: VecDeque<u8> = VecDeque::new();
     let mut total: u64 = 0;
-    let mut truncated = false;
     let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) => break,
-            Ok(n) => {
-                total += n as u64;
-                if kept.len() < limit {
-                    let room = limit - kept.len();
-                    let take = room.min(n);
-                    kept.extend_from_slice(&buf[..take]);
-                    if take < n {
-                        truncated = true;
-                    }
-                } else {
-                    // Past the limit: keep reading and throw the bytes away.
-                    // Stopping here is what would deadlock the child.
-                    truncated = true;
-                }
-            }
-            // A read error means the pipe is unusable; stop rather than spin.
-            Err(_) => break,
+    // A read error means the pipe is unusable; stop rather than spin.
+    while let Ok(n @ 1..) = reader.read(&mut buf).await {
+        let bytes = &buf[..n];
+        if let Some((feed, source)) = &live {
+            feed.push(*source, bytes);
         }
+        total += n as u64;
+        let (first, later) = bytes.split_at(n.min(head_limit - head.len()));
+        head.extend_from_slice(first);
+        rest.extend(later);
+        let extra = rest.len().saturating_sub(limit - head_limit);
+        rest.drain(..extra);
     }
+    let truncated = total > limit as u64;
+    if truncated && split {
+        head.extend_from_slice(OMITTED.as_bytes());
+        rest.drain(..rest.len() - tail_limit);
+    }
+    head.extend(rest);
     (
-        String::from_utf8_lossy(&kept).into_owned(),
+        String::from_utf8_lossy(&head).into_owned(),
         total,
         truncated,
     )
@@ -483,6 +520,7 @@ mod tests {
             stdout_limit_bytes: None,
             stderr_limit_bytes: None,
             sandbox_profile: None,
+            stdin: None,
         }
     }
 
@@ -598,6 +636,7 @@ mod tests {
             stdout_limit_bytes: None,
             stderr_limit_bytes: None,
             sandbox_profile: None,
+            stdin: None,
         };
         let out = run(&f, s, 10_000).await;
         let lines: Vec<&str> = out.stdout.lines().collect();
@@ -684,6 +723,32 @@ mod tests {
         let out = run(&f, s, 20_000).await;
         assert_eq!(out.stdout.len(), 1024);
         assert_eq!(out.stderr.len(), 2048);
+    }
+
+    #[tokio::test]
+    async fn long_output_keeps_its_end_and_watchers_get_all_of_it() {
+        let text: String = (0..5_000).map(|n| format!("line {n}\n")).collect();
+        let feed = Arc::new(Feed::default());
+        let live = Some((Arc::clone(&feed), Source::Stdout));
+        let (kept, total, truncated) = drain(text.as_bytes(), 4_096, live).await;
+        assert_eq!(
+            (kept.len(), total, truncated),
+            (4_096, text.len() as u64, true)
+        );
+        assert!(kept.starts_with("line 0\n") && kept.ends_with("line 4999\n"));
+        assert_eq!(kept.matches(OMITTED).count(), 1);
+        let seen = feed.next(&mut Default::default()).await.unwrap();
+        assert_eq!(seen.data, text.as_bytes());
+
+        for (limit, kept, cut) in [(5, "abcde", false), (3, "abc", true), (0, "", true)] {
+            let got = drain(&b"abcde"[..], limit, None).await;
+            assert_eq!(got, (kept.to_string(), 5, cut));
+        }
+        let fits = "x".repeat(4_096);
+        assert_eq!(
+            drain(fits.as_bytes(), 4_096, None).await,
+            (fits.clone(), 4_096, false)
+        );
     }
 
     /// The process-TREE proof (§26/§60). A parent spawns a child that spawns a

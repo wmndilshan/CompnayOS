@@ -65,8 +65,10 @@ pub struct StatusEntry {
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatusInput {
-    #[serde(rename = "worktreeId")]
-    pub worktree_id: String,
+    /// Absent: the registered repository itself, which is how the control
+    /// plane learns the commit that new worktrees start from.
+    #[serde(rename = "worktreeId", default)]
+    pub worktree_id: Option<String>,
 }
 
 pub struct GitStatus {
@@ -96,7 +98,13 @@ impl Capability for GitStatus {
         let input: StatusInput = serde_json::from_value(input).map_err(|e| {
             CapabilityError::invalid_input(format!("invalid git.status payload: {e}"))
         })?;
-        let worktree = resolve_worktree(ctx, &input.worktree_id)?;
+        let worktree = match &input.worktree_id {
+            Some(id) => resolve_worktree(ctx, id)?,
+            None if ctx.workspace_id == super::worktree::WORKTREE_ROOT_WORKSPACE_ID => {
+                return Err(CapabilityError::invalid_input("name a worktree"));
+            }
+            None => ctx.workspaces.resolve_root(&ctx.workspace_id)?,
+        };
 
         let out = self
             .runner

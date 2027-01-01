@@ -4,11 +4,9 @@ package companyos.execution.v1;
 
 // CompanyOS execution-runtime contract (Phase D Slice 9 §14).
 //
-// Deliberately minimal: three unary RPCs and one capability-shaped request.
-// New work arrives as a new `kind` string served by a registered capability
-// handler, NOT as a new RPC. Streaming is intentionally absent — it will be
-// added when a capability actually produces incremental output (process
-// stdout/stderr), not because gRPC supports it (§38).
+// Deliberately minimal: one capability-shaped request, its control calls, and
+// one stream for process output. New work arrives as a new `kind` string served
+// by a registered capability handler, NOT as a new RPC.
 //
 // This file is the single source of truth for both sides: Rust compiles it
 // with prost/tonic at build time, the TypeScript adapter loads it at runtime
@@ -18,6 +16,11 @@ service ExecutionRuntime {
   rpc Execute(ExecuteRequest) returns (ExecuteResponse);
   rpc Cancel(CancelRequest) returns (CancelResponse);
   rpc Health(HealthRequest) returns (HealthResponse);
+  // The output of a running execution while it runs. A view only: the result
+  // of Execute stays the complete and durable answer, whoever watches. May be
+  // called before Execute; ends when the execution does. A worker from before
+  // this RPC answers UNIMPLEMENTED, so protocol_version stays 1.
+  rpc Watch(WatchRequest) returns (stream OutputChunk);
 }
 
 // Correlation only — never authority. Authorization happened in the
@@ -135,4 +138,23 @@ message HealthResponse {
   // (§45). `ready` above is false when this is false: a runtime that cannot
   // deduplicate cannot safely accept work.
   bool execution_store_ready = 7;
+}
+
+message WatchRequest {
+  uint32 protocol_version = 1;
+  string execution_id = 2;
+}
+
+enum OutputSource {
+  OUTPUT_SOURCE_UNSPECIFIED = 0;
+  OUTPUT_SOURCE_STDOUT = 1;
+  OUTPUT_SOURCE_STDERR = 2;
+}
+
+message OutputChunk {
+  OutputSource source = 1;
+  // Raw bytes: a chunk may end inside a character or a line.
+  bytes data = 2;
+  // Bytes this watcher missed right before `data` because it fell behind.
+  uint64 dropped_bytes = 3;
 }

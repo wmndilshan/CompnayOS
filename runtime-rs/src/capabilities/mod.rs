@@ -43,6 +43,9 @@
 //! containment, timeout, cancellation and durable-record rules as any
 //! production capability; nothing about them is a weakened path.
 
+// Its confined file reads need openat2.
+#[cfg(target_os = "linux")]
+pub mod code;
 pub mod git;
 pub mod hash_files;
 pub mod process_exec;
