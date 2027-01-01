@@ -1,6 +1,7 @@
 /** Encrypted credential vault. Plaintext never enters audit logs or model prompts. */
 
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { hideSecrets } from "../domain/secret-text.ts";
 
 export const VAULT_META_ID = "vault_northstar";
 
@@ -85,7 +86,7 @@ export function redactForLog(value: unknown): unknown {
   if (value == null) return value;
   if (typeof value === "string") {
     if (value.length > 8 && !value.includes(" ")) return maskSecret(value);
-    return value;
+    return hideSecrets(value);
   }
   if (Array.isArray(value)) return value.map(redactForLog);
   if (typeof value === "object") {

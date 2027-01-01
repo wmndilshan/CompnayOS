@@ -1,4 +1,5 @@
 import { newId } from "../domain/ids.ts";
+import { secretsAdded } from "../domain/secret-text.ts";
 import type { AgentRun, OrganizationalActor } from "../domain/runtime-types.ts";
 import { getSql } from "@/lib/db";
 import { claimNextRun, claimRun, releaseRun, renewRun, settledApprovals, sqlAgentSessionStore } from "../infrastructure/agent-session-store.ts";
@@ -234,7 +235,9 @@ const loop = new AgentLoop({
   workerReady: async () => (await executionRuntime.health?.().catch(() => null))?.ready ?? !executionRuntime.health,
   async prepareWorkspace(run, session) {
     await workspaceManager.ensure({ runId: run.id, companyId: session.companyId, repositoryId: session.repositoryId!, baseCommit: session.baseCommit!, actorId: run.agentId, purpose: session.objective, patches: await startingPatches(run.id) });
-    if (run.state === "PLANNING") await workbench.prepareMissing(run.id);
+    if (run.state !== "PLANNING") return;
+    await workbench.prepareMissing(run.id);
+    if (session.missionRunId === run.id) await workbench.reportSecrets(run.id);
   },
   changedFiles: (runId) => workspaceManager.changedFiles(runId),
   capture: (runId) => workspaceManager.capture(runId),
@@ -252,6 +255,9 @@ const loop = new AgentLoop({
       const decision = evaluateToolRequest({ identity: { id: agent.id, role: agent.role, tools: [...agent.tools, "file.edit"] } as never, toolId: "file.edit", path });
       if (decision.outcome === "deny") return `${path}: ${decision.reason} Undo that change.`;
     }
+    const patch = await workspaceManager.capture(runId);
+    const secrets = patch ? secretsAdded(await loadPatchBody(patch.patchSha256)) : [];
+    if (secrets.length) return `What looks like a credential was added: ${secrets.slice(0, 20).map((s) => `${s.path} (${s.kinds.join(", ")})`).join("; ")}. Credentials do not belong in a repository. Read them from the environment. Where a test needs one, use a value nobody could take for real, such as "test-token".`;
     return null;
   },
   org: missionDeps,

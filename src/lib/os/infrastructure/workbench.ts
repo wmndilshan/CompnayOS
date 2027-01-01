@@ -6,6 +6,7 @@ import { RUNNABLE_WORKSPACE_STATES } from "../application/developer-tools.ts";
 import { compareFiles, type FileChange } from "../application/file-changes.ts";
 import { TerminalOutput } from "../application/terminal-output.ts";
 import type { ExecutionKind, ExecutionRequest, ExecutionResult, ExecutionRuntimePort, GitStatusOutput, ProcessExecOutput, TerminalInput } from "../ports/execution-runtime.ts";
+import { secretKinds } from "../domain/secret-text.ts";
 import { listRepositoryToolCommands, SqlCodingWorkspaceStore } from "./developer-tool-store.ts";
 import { audit } from "./store.ts";
 
@@ -15,6 +16,11 @@ import { audit } from "./store.ts";
 const TERMINAL_MS = 12 * 3_600_000;
 const TERMINALS_PER_RUN = 3;
 const PREPARE_MS = 15 * 60_000;
+/** shortcut: the index passes over dot files, so these are looked for in the top
+ *  folder only. Let the worker list them when deeper ones matter. */
+const SECRET_FILES = [".env", ".env.local", ".env.production", ".netrc", ".aws/credentials"];
+/** Text by which the worker's index finds candidates, which are then looked at. */
+const SECRET_SIGNS = ["PRIVATE KEY-----", "AKIA", "ghp_", "github_pat_", "glpat-", "xoxb-", "sk_live_", "sk-", "AIza", "eyJ", "PASSWORD=", "SECRET=", "TOKEN=", "API_KEY="];
 export const ENDED = ["COMPLETED", "FAILED", "CANCELLED"];
 
 export interface TerminalRow {
@@ -71,7 +77,7 @@ export class Workbench {
   private readonly execution: ExecutionRuntimePort;
   private readonly rows = new SqlCodingWorkspaceStore();
   /** Terminals this process listens to. Another process can listen to the same. */
-  private readonly live = new Map<string, { output: TerminalOutput; ended: Promise<void> }>();
+  private readonly live = new Map<string, { output: TerminalOutput; ended: Promise<void>; typed: { lines: number; bytes: number } }>();
   /** Runs in which a person has a check running. */
   private readonly checking = new Set<string>();
 
@@ -120,10 +126,11 @@ export class Workbench {
   }
 
   /** Starts the terminal, or finds it again: the worker runs each id once. */
-  private listen(id: string, runId: string, payload: Record<string, Json>): { output: TerminalOutput; ended: Promise<void> } {
+  private listen(id: string, runId: string, payload: Record<string, Json>) {
     const known = this.live.get(id);
     if (known) return known;
     const output = new TerminalOutput();
+    const typed = { lines: 0, bytes: 0 };
     const onOutput: ExecutionRequest["onOutput"] = (chunk) => output.push(chunk.data, chunk.droppedBytes);
     const follow = async () => {
       const ask = (listener?: ExecutionRequest["onOutput"]) => this.execution.execute({ executionId: id, kind: "process.exec", workspaceId: WORKTREE_ROOT_WORKSPACE_ID, payload, timeoutMs: TERMINAL_MS, metadata: { agentRunId: runId }, onOutput: listener }) as Promise<Answer>;
@@ -139,7 +146,7 @@ export class Workbench {
       const sql = await getSql();
       const outcome = describeEnd(result);
       const closed = await sql`update terminal_sessions set state = 'CLOSED', outcome = ${outcome}, shown_bytes = ${output.end}, closed_at = now() where id = ${id} and state = 'OPEN' returning opened_by`;
-      if (closed.length) await audit(String(closed[0].opened_by), "terminal.closed", "agent_run", runId, `Terminal ${id}: ${outcome.slice(0, 300)}`);
+      if (closed.length) await audit(String(closed[0].opened_by), "terminal.closed", "agent_run", runId, `Terminal ${id}: ${outcome.slice(0, 300)} ${typed.lines} lines (${typed.bytes} bytes) typed, ${output.end} bytes shown, as far as this process saw.`);
     };
     const ended = follow()
       .catch((error: Error) => console.error(`[workbench] terminal ${id}: ${error.message}`))
@@ -148,7 +155,7 @@ export class Workbench {
         // Long enough for those who watch to read the end.
         setTimeout(() => this.live.delete(id), 60_000).unref();
       });
-    const entry = { output, ended };
+    const entry = { output, ended, typed };
     this.live.set(id, entry);
     return entry;
   }
@@ -182,7 +189,14 @@ export class Workbench {
   }
 
   async type(id: string, input: TerminalInput): Promise<boolean> {
-    return (await this.execution.input?.(id, input)) ?? false;
+    const taken = (await this.execution.input?.(id, input)) ?? false;
+    // How much, never what: it can be a password.
+    const typed = this.live.get(id)?.typed;
+    if (taken && typed && "data" in input && input.data) {
+      typed.bytes += input.data.length;
+      typed.lines += input.data.filter((b) => b === 13).length;
+    }
+    return taken;
   }
 
   async closeTerminal(id: string): Promise<void> {
@@ -211,12 +225,16 @@ export class Workbench {
 
   /* --- Work by people ----------------------------------------------------- */
 
+  /** Undefined when one of them is not there or cannot be read. */
+  private async hashes(runId: string, paths: string[]): Promise<{ path: string; sha256: string }[] | undefined> {
+    const { id } = await this.workspace(runId);
+    return (await this.execution.execute({ executionId: newId("bench"), kind: "hash.files", workspaceId: WORKTREE_ROOT_WORKSPACE_ID, payload: { paths: paths.map((p) => `${id}/${p}`) }, timeoutMs: 60_000 })).output?.entries as unknown as { path: string; sha256: string }[] | undefined;
+  }
+
   /** Every file that differs from the base commit, by the hash of its content. */
   async snapshot(runId: string): Promise<Record<string, string>> {
     const { files } = await this.run<GitStatusOutput>(runId, "git.status", {});
-    const workspace = await this.workspace(runId);
     const found: Record<string, string> = {};
-    const hash = async (paths: string[]) => (await this.execution.execute({ executionId: newId("bench"), kind: "hash.files", workspaceId: WORKTREE_ROOT_WORKSPACE_ID, payload: { paths: paths.map((p) => `${workspace.id}/${p}`) }, timeoutMs: 60_000 })).output?.entries as unknown as { path: string; sha256: string }[] | undefined;
     const mark = new Map(files.map((f) => [f.path, (f.unstaged ?? f.staged) === "UNTRACKED" || f.staged === "ADDED" ? "new " : ""]));
     const there: string[] = [];
     for (const f of files) {
@@ -225,10 +243,10 @@ export class Workbench {
       if (f.previousPath) found[f.previousPath] = "deleted";
     }
     if (!there.length) return found;
-    const all = await hash(there);
+    const all = await this.hashes(runId, there);
     for (const [i, path] of there.entries()) {
       // One file that cannot be hashed, such as a link, must not hide the others.
-      const sha = all ? all[i]?.sha256 : (await hash([path]))?.[0]?.sha256;
+      const sha = all ? all[i]?.sha256 : (await this.hashes(runId, [path]))?.[0]?.sha256;
       found[path] = `${mark.get(path) ?? ""}${sha ?? "unreadable"}`;
     }
     return found;
@@ -313,6 +331,27 @@ export class Workbench {
     const byPeople = await sql`select changed from interventions where run_id = any(${runs}) and changed is not null`;
     const fine = new Set([...approved.map((a) => String(a.path)), ...byPeople.flatMap((i) => (JSON.parse(String(i.changed)) as FileChange[]).filter((c) => c.change === "deleted").map((c) => c.path))]);
     return deleted.filter((path) => !fine.has(path));
+  }
+
+  /** Tells people, at the start of a mission, where its repository seems to hold
+   *  credentials. Agents do not see them in files or output, but a program they
+   *  run can read them. Never a reason not to work. */
+  async reportSecrets(runId: string): Promise<void> {
+    type Found = { matches?: { path: string; line: number; text: string }[]; index?: { withheld?: number } };
+    const places: string[] = [];
+    let withheld = 0;
+    try {
+      for (const text of SECRET_SIGNS) {
+        const found = await this.run<Found>(runId, "code.query", { op: "search", text, caseSensitive: true, limit: 50 });
+        withheld = found.index?.withheld ?? withheld;
+        for (const m of found.matches ?? []) for (const kind of secretKinds(m.text)) places.push(`${m.path}:${m.line} (${kind})`);
+      }
+    } catch (error) {
+      return void (await audit("system", "secrets.not_checked", "agent_run", runId, (error as Error).message.slice(0, 300)));
+    }
+    for (const path of SECRET_FILES) if (await this.hashes(runId, [path])) places.push(path);
+    if (withheld) places.push(`${withheld} ${withheld === 1 ? "file" : "files"} named like credentials, whose content agents are not shown`);
+    if (places.length) await audit("system", "secrets.found", "agent_run", runId, `This repository seems to hold credentials: ${[...new Set(places)].join("; ").slice(0, 1_500)}. Replace them, and take them out of the repository.`);
   }
 
   /* --- Packages ------------------------------------------------------------ */

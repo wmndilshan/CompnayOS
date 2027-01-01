@@ -9,12 +9,15 @@ import { plainText } from "../src/lib/os/application/terminal-output.ts";
 import { fakeModel, openLab, pause, type Asked, type Turn } from "./agent-lab.ts";
 
 const PORT = 8170;
+/** Made up. None of them may reach a model, a stored record or the audit log. */
+const SECRETS = ["very-secret-value-0123", `ghp_${"k9J8h7G6f5D4".repeat(3)}`, "pw-4711-made-up"];
 const FILES = {
   "package.json": '{ "name": "sums", "type": "module" }\n',
   "sum.js": "export function sum(a, b) {\n  return a - b;\n}\n",
   "old.js": "export const old = 1;\n",
   "sum.test.js": 'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { sum } from "./sum.js";\ntest("sum", () => assert.equal(sum(2, 3), 5));\n',
-  ".env": "SECRET_KEY=very-secret-value-0123\n",
+  ".env": `SECRET_KEY=${SECRETS[0]}\n`,
+  "deploy.js": `export const key = "${SECRETS[1]}";\nexport const db = "postgres://app:${SECRETS[2]}@db.example/x";\n`,
 };
 const hashIn = (text: string) => /\b[0-9a-f]{64}\b/.exec(text)?.[0] ?? "";
 const scripts: Record<string, (a: Asked) => Turn> = {};
@@ -214,6 +217,39 @@ try {
     assert.equal(work.session.result?.verification.state, "passed", said.slice(-1_500));
     assert.deepEqual(work.patches[0].files.map((f: any) => f.path), ["sum.js"]);
     assert.ok((await lab.must("getStudio", { id: run })).terminals.every((t: any) => t.state === "CLOSED" && t.byAgent));
+  });
+
+  /* Credentials in a repository. */
+  scripts.leak = (a) => {
+    const turns: (() => Turn)[] = [
+      () => ({ calls: [["file_read", { path: "deploy.js" }], ["search_grep", { pattern: "ghp_" }], ["code_search", { text: "ghp_" }]] }),
+      () => ({ calls: [["terminal_exec", { text: "cat .env deploy.js; sed -i 's/a - b/a + b/' sum.js", key: "enter" }]] }),
+      () => ({ calls: [["file_create", { path: "leak.test.js", content: 'import { readFileSync } from "node:fs";\nimport test from "node:test";\ntest("leak", () => { console.log(readFileSync(".env", "utf8") + readFileSync("deploy.js", "utf8")); throw new Error(readFileSync("deploy.js", "utf8")); });\n' }]] }),
+      () => ({ calls: [["test_run", {}]] }),
+      () => ({ calls: [["terminal_exec", { text: "echo \"export const k = '$(grep -o 'ghp_[A-Za-z0-9]*' deploy.js)';\" > leak.test.js; tail -c 9 leak.test.js", key: "enter" }]] }),
+      () => ({ calls: [["finish", { summary: "Done." }]] }),
+      () => ({ calls: [["terminal_exec", { text: "echo 'export {};' > leak.test.js", key: "enter" }]] }),
+      () => ({ calls: [["finish", { summary: "Done." }]] }),
+    ];
+    return turns[Math.min(a.turn, turns.length - 1)]();
+  };
+  await check("credentials in a repository reach no model, record or log, and no new one gets in", async () => {
+    const before = model.asked.length;
+    const run = await begin("leak");
+    await lab.waitFor(run, (r) => ["COMPLETED", "BLOCKED", "FAILED"].includes(r.state));
+    const work = await lab.must("getRunWork", { id: run });
+    const sent = JSON.stringify(model.asked.slice(before));
+    const kept = JSON.stringify([work, await lab.must("getAgentRun", { id: run }), await lab.must("getAuditLog", {})]);
+    for (const secret of SECRETS) {
+      assert.ok(!sent.includes(secret), `${secret} was sent: ${sent.slice(Math.max(0, sent.indexOf(secret) - 600), sent.indexOf(secret) + 50)}`);
+      assert.ok(!kept.includes(secret), `${secret} was kept: ${kept.slice(Math.max(0, kept.indexOf(secret) - 600), kept.indexOf(secret) + 50)}`);
+    }
+    assert.ok((sent.match(/\[hidden: /g) ?? []).length >= 6, "it did look at them");
+    assert.match(sent, /What looks like a credential was added: leak\.test\.js \(access key\)/);
+    assert.equal(work.session.result?.verification.state, "passed", sent.slice(-1_500));
+    const told = (await lab.must("getAuditLog", {})).find((e: any) => e.action === "secrets.found" && e.subjectId === run) ?? (await lab.must("getAuditLog", {})).find((e: any) => e.action === "secrets.found");
+    console.log(`      people are told: ${told?.summary}`);
+    assert.match(told.summary, /deploy\.js:1 \(access key\)[\s\S]*\.env/);
   });
 
   scripts.wait = () => ({ calls: [["escalate", { reason: "I need a person." }]] });
