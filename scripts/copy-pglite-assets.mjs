@@ -3,7 +3,8 @@
  * Nitro bundles @electric-sql/pglite JS but not the sibling wasm/data files
  * that `new URL("./pglite.wasm", import.meta.url)` resolves to. Copy them next
  * to the generated function so `vite preview` of the Vercel output can boot
- * PGLite when DATABASE_URL is unset.
+ * PGLite when DATABASE_URL is unset. The same for the description of the worker's
+ * calls, which the gRPC adapter reads from a file beside itself.
  */
 import { copyFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -27,4 +28,5 @@ for (const name of ["pglite.data", "pglite.wasm", "initdb.wasm"]) {
   }
   copyFileSync(src, join(destDir, name));
 }
+copyFileSync(join(root, "runtime-rs/proto/execution.proto"), join(destDir, "../_ssr/execution.proto"));
 console.log("[pglite] copied wasm/data next to bundled runtime");

@@ -1,8 +1,8 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { Box, Button, Checkbox, Container, ExpandableSection, ContentLayout, Form, FormField, Header, Input, Select, SpaceBetween, Table } from "@cloudscape-design/components";
-import { getCompanies, getCredentials, getKnowledge, getRepositories, postKnowledgeDecision, postRepository, postRepositoryCommand, postRepositoryRemote } from "@/lib/os/fns";
+import { Box, Button, Checkbox, Container, ExpandableSection, ContentLayout, Form, FormField, Header, Input, Select, SpaceBetween, Table, Textarea } from "@cloudscape-design/components";
+import { getCompanies, getCredentials, getKnowledge, getRepositories, postKnowledgeDecision, postRepository, postRepositoryCommand, postRepositoryRemote, postRepositoryRules } from "@/lib/os/fns";
 
 export const Route = createFileRoute("/_console/repositories")({ component: RepositoriesPage });
 
@@ -13,13 +13,14 @@ function RepositoriesPage() {
   const repositories = useQuery({ queryKey: ["repositories"], queryFn: () => getRepositories({ data: {} }) });
   const companies = useQuery({ queryKey: ["companies"], queryFn: () => getCompanies() });
   const [link, setLink] = useState({ companyId: "", name: "", workspaceId: "" });
-  const [command, setCommand] = useState({ repositoryId: "", toolId: "test.run", words: "", postgres: false });
+  const [command, setCommand] = useState({ repositoryId: "", toolId: "test.run", words: "", postgres: false, redis: false, own: "" });
   const refresh = () => qc.invalidateQueries({ queryKey: ["repositories"] });
   const add = useMutation({ mutationFn: () => postRepository({ data: link }), onSuccess: refresh });
   const set = useMutation({
     mutationFn: () => {
       const [program, ...args] = command.words.trim().split(/\s+/);
-      return postRepositoryCommand({ data: { repositoryId: command.repositoryId, toolId: command.toolId as "test.run", program, args, services: command.postgres ? ["postgres"] : [] } });
+      const own = command.own.trim() ? JSON.parse(command.own) : [];
+      return postRepositoryCommand({ data: { repositoryId: command.repositoryId, toolId: command.toolId as "test.run", program, args, services: [...(command.postgres ? (["postgres"] as const) : []), ...(command.redis ? (["redis"] as const) : []), ...own] } });
     },
     onSuccess: refresh,
   });
@@ -35,7 +36,8 @@ function RepositoriesPage() {
             { id: "name", header: "Name", cell: (r) => r.name },
             { id: "workspace", header: "Worker workspace", cell: (r) => r.workspaceId ?? "not linked" },
             { id: "publishing", header: "Published at", cell: (r) => (r.publishing ? `${r.publishing.remote}, ${r.publishing.baseBranch}${r.publishing.allowMerge ? ", merging on" : ""}` : "nowhere") },
-            { id: "commands", header: "Checks", cell: (r) => r.commands.map((c) => <div key={c.toolId}>{c.toolId}: <Box variant="code">{c.command}</Box>{c.services.length ? ` with ${c.services.join(", ")}` : ""}</div>) },
+            { id: "rules", header: "Also allowed", cell: (r) => <Rules repository={r} onSaved={refresh} /> },
+            { id: "commands", header: "Checks", cell: (r) => r.commands.map((c) => <div key={c.toolId}>{c.toolId}: <Box variant="code">{c.command}</Box>{c.services.length ? ` with ${c.services.map((x) => (typeof x === "string" ? x : x.name)).join(", ")}` : ""}</div>) },
           ]}
           items={repositories.data ?? []}
           loading={repositories.isLoading}
@@ -61,6 +63,8 @@ function RepositoriesPage() {
                 <FormField label="Tool"><Select selectedOption={pick(TOOLS, command.toolId)} options={TOOLS} onChange={(e) => setCommand({ ...command, toolId: e.detail.selectedOption.value! })} /></FormField>
                 <FormField label="Command" description="A program and its arguments, separated by spaces. No shell runs it."><Input value={command.words} onChange={(e) => setCommand({ ...command, words: e.detail.value })} placeholder="npm test" /></FormField>
                 <Checkbox checked={command.postgres} onChange={(e) => setCommand({ ...command, postgres: e.detail.checked })} description="Empty, only for this check, and gone with it. Its address is in DATABASE_URL and in the PG variables.">Give it a temporary PostgreSQL</Checkbox>
+                <Checkbox checked={command.redis} onChange={(e) => setCommand({ ...command, redis: e.detail.checked })} description="Likewise. Its address is in REDIS_URL.">Give it a temporary Redis</Checkbox>
+                <FormField label="Programs to start first" description="Optional. A JSON list, started in this order in the sandbox of the check. One with a port counts as started when it listens there; the check finds it in <NAME>_URL."><Textarea rows={3} value={command.own} placeholder={'[{ "name": "api", "program": "node", "args": ["server.js"], "port": 4000 }]'} onChange={(e) => setCommand({ ...command, own: e.detail.value })} /></FormField>
               </SpaceBetween>
             </Form>
           </form>
@@ -68,6 +72,20 @@ function RepositoriesPage() {
         <Publishing repositories={repositories.data ?? []} onSaved={refresh} />
       </SpaceBetween>
     </ContentLayout>
+  );
+}
+
+/** What is allowed beyond the checks. All of it happens in the sandbox. */
+function Rules({ repository: { id, name, rules }, onSaved }: { repository: { id: string; name: string; rules: { agentTerminals: boolean; installs: boolean; installScripts: boolean } }; onSaved: () => void }) {
+  const save = useMutation({ mutationFn: (change: Partial<typeof rules>) => postRepositoryRules({ data: { repositoryId: id, ...rules, ...change } }), onSuccess: onSaved });
+  const box = (key: keyof typeof rules, text: string, description: string, disabled = false) => <Checkbox checked={rules[key]} disabled={disabled || save.isPending} ariaLabel={`${text}, ${name}`} description={description} onChange={(e) => save.mutate({ [key]: e.detail.checked })}>{text}</Checkbox>;
+  return (
+    <SpaceBetween size="xxs">
+      {box("agentTerminals", "Terminals for agents", "An agent can then read everything that is committed here, also secrets.")}
+      {box("installs", "Installing packages", "From the registries that the worker allows, as the lock file names them.")}
+      {box("installScripts", "Their install scripts", "Code of the packages runs, without a network.", !rules.installs)}
+      {save.isError ? <Box color="text-status-error">{(save.error as Error).message}</Box> : null}
+    </SpaceBetween>
   );
 }
 
