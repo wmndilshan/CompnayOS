@@ -66,6 +66,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Feed {
+    /// How many bytes have come so far.
+    pub fn written(&self) -> u64 {
+        lock(&self.state).written
+    }
+
     pub fn push(&self, source: Source, data: &[u8]) {
         let mut state = lock(&self.state);
         let start = state.written;

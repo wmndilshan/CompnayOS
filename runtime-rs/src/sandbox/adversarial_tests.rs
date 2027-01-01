@@ -1050,6 +1050,48 @@ async fn timeout_still_kills_the_whole_process_tree_inside_a_sandbox() {
     );
 }
 
+#[tokio::test]
+async fn a_program_that_only_waits_is_stopped_and_one_made_to_wait_is_not() {
+    if !capabilities().supports_hard_isolation() {
+        return;
+    }
+    let ws = workspace();
+    let backend = LinuxSandboxBackend::detect();
+    let toolchain = crate::sandbox::filesystem::toolchain_prefixes(&[
+        crate::process::test_support::fixture_binary(),
+    ]);
+    let policy = SandboxProfile::Test.to_policy(ws.root.clone(), &toolchain);
+    let run = |name: &'static str, args: &'static [&'static str], held: bool| {
+        let id = format!("companyos-stall-{name}-{}", std::process::id());
+        let prepared = backend.prepare(&policy, &id).expect("sandbox");
+        let approved = ws.policy.approve(&spec(args), &ws.root).expect("fine");
+        async move {
+            let supervisor = ProcessSupervisor::with_term_grace(Duration::from_millis(300))
+                .stalled_after(Duration::from_secs(1));
+            let cancel = CancelToken::new();
+            let limit = Duration::from_secs(4);
+            let live = Some(Default::default());
+            let run = supervisor.run_watched(&approved, &cancel, limit, Some(&prepared), live);
+            // Not before it runs: a program cannot start in a sandbox that stands still.
+            let stop = async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                prepared.hold(held);
+            };
+            tokio::join!(run, stop).0.expect("start")
+        }
+    };
+    let (waits, works, held) = tokio::join!(
+        run("waits", &["sleep", "60000"], false),
+        run("works", &["spin", "2500"], false),
+        run("held", &["sleep", "60000"], true),
+    );
+    let timed_out = crate::process::supervisor::Termination::TimedOut;
+    assert!(waits.stalled && waits.termination == timed_out);
+    assert!(waits.duration_ms < 3_500, "{waits:?}");
+    assert!(!works.stalled, "{works:?}");
+    assert!(!held.stalled && held.termination == timed_out, "{held:?}");
+}
+
 /// A sandboxed program must not be able to signal anything outside its sandbox.
 ///
 /// Requests no memory or process limit, so it needs no cgroup and runs on any

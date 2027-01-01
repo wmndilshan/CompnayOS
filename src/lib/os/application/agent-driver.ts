@@ -200,6 +200,9 @@ async function startingPatches(runId: string): Promise<string[]> {
   return patches;
 }
 
+/** Nobody writes these by hand. */
+const MADE_BY_TOOLS = /(^|\/)(target\/(debug|release)|node_modules|__pycache__|\.pytest_cache|\.venv|venv\/(bin|lib))\//;
+
 export const modelGateway = new ModelGateway();
 
 const loop = new AgentLoop({
@@ -251,6 +254,8 @@ const loop = new AgentLoop({
   async overstepped(runId, agent, files) {
     const deleted = await workbench.unapprovedDeletions(runId, files.filter((f) => f.changeType === "DELETED").map((f) => f.path));
     if (deleted.length) return `These files were deleted without file_delete, which asks a person: ${deleted.slice(0, 20).join(", ")}. Put them back (git show HEAD:path > path in a terminal, or file_create with their content), then use file_delete if they must go.`;
+    const made = files.filter((f) => f.changeType === "ADDED" && MADE_BY_TOOLS.test(f.path)).map((f) => f.path);
+    if (made.length) return `${made.length} files that a build or an installation made are part of your change, such as ${made.slice(0, 3).join(", ")}. Name their folder in .gitignore or remove them.`;
     for (const { path } of files) {
       const decision = evaluateToolRequest({ identity: { id: agent.id, role: agent.role, tools: [...agent.tools, "file.edit"] } as never, toolId: "file.edit", path });
       if (decision.outcome === "deny") return `${path}: ${decision.reason} Undo that change.`;

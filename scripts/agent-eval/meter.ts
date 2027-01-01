@@ -52,7 +52,6 @@ export async function openMeter(input: { port: number; upstream: string; key: st
     } catch {
       if (!response.headersSent) response.writeHead(502);
     }
-    response.end();
     const usage = received.split("\n").filter((l) => l.startsWith("data: {") && l.includes('"usage":{')).map((l) => JSON.parse(l.slice(6)).usage).at(-1);
     let microUsd = worst;
     if (usage) {
@@ -64,6 +63,7 @@ export async function openMeter(input: { port: number; upstream: string; key: st
     held -= worst;
     settled += microUsd;
     appendFileSync(input.ledger, `${JSON.stringify({ at: new Date().toISOString(), label: input.label, model, status, microUsd, usage: usage ? [usage.prompt_tokens, usage.prompt_tokens_details?.cached_tokens ?? 0, usage.completion_tokens] : "estimated" })}\n`);
+    response.end(); // the caller goes on when it is written down
   });
   await new Promise<void>((r) => server.listen(input.port, "127.0.0.1", r));
   return {

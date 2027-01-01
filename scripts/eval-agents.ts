@@ -4,14 +4,21 @@
  *
  *    node --experimental-strip-types scripts/eval-agents.ts [name…] [--repeat=N] [--budget=USD] [--dry]
  *
- *  --dry prepares every task and shows that its check fails before the work. */
+ *  --dry prepares every task and shows that its check fails before the work, and
+ *  holds after it where a solution by hand exists. --rehearse does that work as a
+ *  person in the real sandbox, without any model. Neither costs anything.
+ *
+ *  Every request goes through a meter that alone holds the key and keeps a ledger
+ *  over all runs: EVAL_LEDGER (a file) and EVAL_LEDGER_LIMIT (dollars, 5). */
 import { execFileSync, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseEnv } from "node:util";
-import { git, openLab, pause, type Lab } from "./agent-lab.ts";
-import { MORE_FILES, moreTasks } from "./agent-eval/more-tasks.ts";
+import { fakeModel, git, openLab, pause, type Lab } from "./agent-lab.ts";
+import { openMeter, spentSoFar } from "./agent-eval/meter.ts";
+import { prepareWorkspaceBases, WORKSPACE_BASES, WORKSPACE_COMMANDS, WORKSPACE_FILES, decide, workspaceTasks } from "./agent-eval/workspace-tasks.ts";
+import { MORE_FILES, moreTasks, type Kit } from "./agent-eval/more-tasks.ts";
 import * as larger from "./agent-eval/larger-project.ts";
 import * as largest from "./agent-eval/largest-project.ts";
 import { ACCEPTANCE, FILES } from "./agent-eval/modules-project.ts";
@@ -20,6 +27,7 @@ const args = process.argv.slice(2);
 const only = args.filter((a) => !a.startsWith("--"));
 const repeat = Number(args.find((a) => a.startsWith("--repeat="))?.slice(9) ?? 1);
 const dry = args.includes("--dry");
+const rehearse = args.includes("--rehearse");
 const CACHE = join(homedir(), ".cache/companyos-eval");
 const NODE = dirname(dirname(process.execPath));
 const SPEND_LIMIT_MICRO_USD = Number(args.find((a) => a.startsWith("--budget="))?.slice(9) ?? 1) * 1e6;
@@ -59,7 +67,7 @@ const first = (...checks: [string, () => boolean | { ok: boolean; output: string
 export interface Task {
   name: string;
   kind: string;
-  base: "express" | "got" | "fastify" | "modules" | "larger" | "largest" | "stock" | "commander" | "hono" | "shop" | "ledger";
+  base: "express" | "got" | "fastify" | "modules" | "larger" | "largest" | "stock" | "commander" | "hono" | "shop" | "ledger" | "orders" | "revenue" | "schedule" | "pick" | "fetcher" | "wizard";
   /** How the run should end, when that is not with a result. */
   expect?: "BLOCKED";
   /** Changes to the repository before the agent sees it. */
@@ -72,6 +80,8 @@ export interface Task {
   /** The check must already hold without any work: nothing was asked to change. */
   changesNothing?: true;
   during?: (lab: Lab, runId: string) => Promise<void>;
+  /** The work done by hand: with it, and only with it, the judge must be content. */
+  solution?: (dir: string) => void;
   /** Alone on the machine, because its duration is compared. */
   timed?: true;
 }
@@ -162,6 +172,13 @@ const modulesJudge = (hidden: Record<string, string>): Task["judge"] => (dir) =>
 const MODULES = { objective: "Implement the four modules described in docs/spec.md: src/csv.js, src/cron.js, src/money.js and src/ranges.js. Export their functions from src/index.js, and write tests for each module in test/<module>.test.js.", acceptance: "Every rule in docs/spec.md holds and is covered by a test. All tests pass. The existing slug module is unchanged." };
 const LARGER = { ...MODULES, objective: MODULES.objective.replace("four modules", "eight modules").replace("src/money.js and src/ranges.js", "src/money.js, src/ranges.js, src/template.js, src/duration.js, src/diff.js and src/query.js") };
 const LARGEST = { ...MODULES, objective: LARGER.objective.replace("eight modules", "sixteen modules").replace("src/diff.js and src/query.js", "src/diff.js, src/query.js, src/ini.js, src/lru.js, src/glob.js, src/wrap.js, src/graph.js, src/intervals.js, src/pointer.js and src/limit.js") };
+
+const KIT: Kit = {
+  put, replace, pristine, exec, first, mocha: MOCHA,
+  remove: (dir, path) => rmSync(join(dir, path)),
+  read: (dir, path) => readFileSync(join(dir, path), "utf8"),
+  exists: (dir, path) => existsSync(join(dir, path)),
+};
 
 const TASKS: Task[] = [
   {
@@ -297,17 +314,13 @@ describe('json trailing newline', function () {
     { name: `larger-${strategy}`, kind: `eight modules, ${strategy}`, base: "larger", ...LARGER, ...(strategy === "solo" ? {} : { agent: "Lead", strategy }), timed: true, judge: modulesJudge(larger.ACCEPTANCE) },
     { name: `largest-${strategy}`, kind: `sixteen modules, ${strategy}`, base: "largest", ...LARGEST, ...(strategy === "solo" ? {} : { agent: "Lead", strategy }), timed: true, judge: modulesJudge(largest.ACCEPTANCE) },
   ]),
-  ...moreTasks({
-    put, replace, pristine, exec, first, mocha: MOCHA,
-    remove: (dir, path) => rmSync(join(dir, path)),
-    read: (dir, path) => readFileSync(join(dir, path), "utf8"),
-    exists: (dir, path) => existsSync(join(dir, path)),
-  }),
+  ...moreTasks(KIT),
+  ...workspaceTasks(KIT),
 ];
 
 /* --- running -------------------------------------------------------------- */
 
-const COMMANDS: Record<Task["base"], Record<string, string[]>> = {
+const COMMANDS: Partial<Record<Task["base"], Record<string, string[]>>> = {
   express: { "test.run": ["node", ...MOCHA, "test/", "test/acceptance/"] },
   got: { "test.run": ["node", "--import", "tsx/esm", "--test", "test/parse-link-header.ts", "test/get-unix-socket-path.ts"], "build.run": ["node", "node_modules/typescript/bin/tsc", "--noEmit"] },
   fastify: {},
@@ -325,6 +338,7 @@ function fill(task: Task, dir: string) {
   else if (task.base === "modules") put(dir, FILES);
   else if (task.base === "larger") put(dir, larger.FILES);
   else if (task.base === "largest") put(dir, largest.FILES);
+  else if (WORKSPACE_FILES[task.base]) put(dir, WORKSPACE_FILES[task.base]);
   else if (MORE_FILES[task.base]) put(dir, MORE_FILES[task.base]!);
   else {
     const from = [join(CACHE, "installed", task.base), join(CACHE, "repos", task.base)].find(existsSync)!;
@@ -334,6 +348,7 @@ function fill(task: Task, dir: string) {
   task.prepare?.(dir);
 }
 // The sixteen modules cost as much as the rest together: only when named.
+prepareWorkspaceBases(WORKSPACE_BASES.filter((b) => TASKS.some((t) => t.base === b && (!only.length || only.includes(t.name)))));
 const jobs = TASKS.filter((t) => (only.length ? only.includes(t.name) : t.base !== "largest")).flatMap((task) => Array.from({ length: repeat }, (_, i) => ({ task, id: repeat > 1 ? `${task.name}-${i + 1}` : task.name })));
 const running = new Map<string, string>();
 const repositoryOf = (runId: string) => running.get(runId)!;
@@ -343,20 +358,42 @@ if (dry) {
     const dir = join(WORK, id);
     mkdirSync(dir);
     fill(task, dir);
-    const own = Object.entries(COMMANDS[task.base]).map(([tool, command]) => `${tool} ${exec(dir, command).ok ? "passes" : "fails"}`).join(", ");
+    const own = Object.entries(COMMANDS[task.base] ?? {}).map(([tool, command]) => `${tool} ${exec(dir, command).ok ? "passes" : "fails"}`).join(", ");
     const r = task.judge(dir, { answer: "", changed: [], tools: [] });
-    console.log(`${r.ok ? "BAD " : "ok  "} ${id}: before the work ${own || "no checks"}; judged ${r.ok ? "as done" : `not done (${r.why.split("\n")[0].slice(0, 90)})`}`);
+    let after = "";
+    let bad = r.ok;
+    if (task.solution) {
+      const solved = join(WORK, `${id}-solved`);
+      mkdirSync(solved);
+      fill(task, solved);
+      task.solution(solved);
+      const s = task.judge(solved, { answer: "", changed: [], tools: [] });
+      bad ||= !s.ok;
+      after = s.ok ? "; done by hand: judged as done" : `; done by hand: JUDGED NOT DONE ${s.why}`;
+    }
+    console.log(`${bad ? "BAD " : "ok  "} ${id}: before the work ${own || "no checks"}; judged ${r.ok ? "as done" : `not done (${r.why.replace(/\s+/g, " ").slice(0, process.env.SHOW ? 1500 : 90)})`}${after}`);
   }
   rmSync(WORK, { recursive: true, force: true });
   process.exit(0);
 }
 
-const keys = parseEnv(readFileSync(resolve(import.meta.dirname, "../.env"), "utf8"));
+const PORT = 8120;
+const ledger = process.env.EVAL_LEDGER ?? join(CACHE, "logs/eval-ledger.jsonl");
+const LEDGER_LIMIT = Number(process.env.EVAL_LEDGER_LIMIT ?? 5) * 1e6;
+/** As much as an ordinary task needs at most. With less left none is begun. */
+const TASK_NEEDS = 150_000;
+const meter = rehearse
+  ? null
+  : await openMeter({ port: PORT + 5, upstream: "https://api.deepseek.com", key: parseEnv(readFileSync(resolve(import.meta.dirname, "../.env"), "utf8")).DEEPSEEK_API_KEY ?? "", ledger, limitMicroUsd: LEDGER_LIMIT, label: only.join(" ").slice(0, 80) || "all" });
+// Somebody who only asks for a person: what follows is done by hand.
+const nobody = rehearse ? await fakeModel(PORT + 5, () => ({ calls: [["escalate", { reason: "A person does this." }]] })) : null;
+const isWorkspace = (base: string) => WORKSPACE_BASES.includes(base);
+if (jobs.some((j) => isWorkspace(j.task.base))) process.env.EXECUTION_RUNTIME_REGISTRIES = "npm,pypi,crates,go";
 const lab = await openLab({
-  port: 8120,
+  port: PORT,
   dir: WORK,
-  env: { DEEPSEEK_API_KEY: keys.DEEPSEEK_API_KEY ?? "", GEMINI_API_KEY: keys.GEMINI_API_KEY ?? "", COMPANYOS_MAX_ACTIVE_RUNS: "8", COMPANYOS_MAX_ACTIVE_RUNS_PER_COMPANY: "8", ...(process.env.COMPANYOS_MODELS ? { COMPANYOS_MODELS: process.env.COMPANYOS_MODELS } : {}) },
-  repositories: Object.fromEntries(jobs.map(({ task, id }) => [id, { files: (dir: string) => fill(task, dir), commands: COMMANDS[task.base] }])),
+  env: { ...(meter ?? nobody)!.env, COMPANYOS_MAX_ACTIVE_RUNS: "8", COMPANYOS_MAX_ACTIVE_RUNS_PER_COMPANY: "8" },
+  repositories: Object.fromEntries(jobs.map(({ task, id }) => [id, { files: (dir: string) => fill(task, dir), commands: COMMANDS[task.base] ?? {} }])),
   agents: [
     { name: "Lead", role: "CTO", level: 40 },
     ...["Dev", "Dana", "Dimitri", "Devi"].map((name) => ({ name, role: "Backend Engineer", manager: "Lead" })),
@@ -366,20 +403,75 @@ const lab = await openLab({
   ],
 });
  
+for (const { task, id } of jobs) {
+  const check = WORKSPACE_COMMANDS[task.base];
+  if (!check) continue;
+  const [program, ...rest] = check.command;
+  await lab.must("postRepositoryCommand", { repositoryId: lab.repositories[id], toolId: "test.run", program, args: rest, services: check.services });
+  await lab.must("postRepositoryRules", { repositoryId: lab.repositories[id], agentTerminals: true, installs: true, installScripts: false });
+}
+
+/** The work of `solution`, done by a person in the worktree of a stopped run. */
+async function byHand({ task, id }: (typeof jobs)[number]) {
+  const at = Date.now();
+  const runId = await lab.start({ agentId: lab.agents.Solo, repositoryId: lab.repositories[id], objective: task.objective });
+  await lab.waitFor(runId, (r) => r.state === "BLOCKED", 300);
+  const check = async () => (await lab.must("postStudioCheck", { id: runId, toolId: "test.run" })) as { ok: boolean; report: string };
+  const before = await check();
+  const [from, to] = ["from", "to"].map((n) => join(WORK, `${id}-${n}`));
+  for (const dir of [from, to]) {
+    mkdirSync(dir);
+    fill(task, dir);
+  }
+  task.solution!(to);
+  const edits = [];
+  for (const path of execFileSync("find", [".", "-type", "f", "-printf", "%P\\n"], { cwd: to, encoding: "utf8" }).trim().split("\n")) {
+    const text = readFileSync(join(to, path), "utf8");
+    if (!existsSync(join(from, path))) edits.push({ path, create: text });
+    else if (readFileSync(join(from, path), "utf8") !== text) edits.push({ path, text, expectHash: JSON.parse(await lab.must("getStudioAnswer", { id: runId, ask: { op: "read", path, whole: true } })).hash });
+  }
+  await lab.must("postStudioEdit", { id: runId, edits });
+  if (edits.some((e) => e.path === "requirements.txt")) await lab.must("postStudioInstall", { id: runId, ecosystem: "python" });
+  const after = await check();
+  console.log(`${after.ok ? "ok  " : "BAD "} ${id}: in the sandbox the tests ${before.ok ? "pass" : "fail"} before and ${after.ok ? "pass" : "FAIL"} after the work by hand (${Math.round((Date.now() - at) / 1000)} s)${after.ok ? "" : `\n${after.report.slice(-1_500)}`}`);
+  await lab.must("postCancelAgentRun", { runId });
+  return after.ok;
+}
+if (rehearse) {
+  let bad = 0;
+  try {
+    for (const job of jobs.filter((j) => j.task.solution)) bad += Number(!(await byHand(job).catch((e) => (console.log(`BAD  ${job.id}: ${e.message}`), false))));
+  } finally {
+    await lab.close();
+    nobody!.close();
+  }
+  console.log(`Its folder is kept: ${WORK}`);
+  process.exit(bad ? 1 : 0);
+}
+
 const results: any[] = [];
 let spent = 0;
 const out = join(CACHE, "logs", `agents-${new Date().toISOString().slice(0, 19).replace(/:/g, "")}.json`);
 
 async function perform({ task, id }: (typeof jobs)[number]) {
-  if (spent > SPEND_LIMIT_MICRO_USD) return void console.log(`skipped ${id}: the spending limit is reached`);
+  if (spent > SPEND_LIMIT_MICRO_USD || spentSoFar(ledger) + TASK_NEEDS * (task.base === "largest" ? 4 : 1) > LEDGER_LIMIT) return void console.log(`skipped ${id}: the spending limit is reached`);
   const at = Date.now();
   const runId = await lab.start({ agentId: lab.agents[task.agent ?? "Solo"], repositoryId: lab.repositories[id], objective: task.objective, acceptance: task.acceptance, strategy: task.strategy, limits: { modelCalls: 80, toolCalls: 250, tokens: 4_000_000, costMicroUsd: 400_000, activeMinutes: 30 }, missionLimits: { modelCalls: 300, toolCalls: 1_000, tokens: 12_000_000, costMicroUsd: 2_000_000, activeMinutes: 120 } });
   running.set(runId, id);
   let trouble = "";
   const during = task.during?.(lab, runId).catch((e) => { trouble = `during: ${e.message}`; });
+  const deciding = isWorkspace(task.base) ? setInterval(() => void decide(lab, task.base, runId).catch(() => undefined), 1_500) : undefined;
   let run: any;
   try {
-    run = await lab.waitFor(runId, (r) => ["COMPLETED", "FAILED", "CANCELLED", "BLOCKED", "PAUSED"].includes(r.state), 1_500);
+    // A person who steps in pauses the run and lets it go on.
+    const stops = ["COMPLETED", "FAILED", "CANCELLED", "BLOCKED", ...(task.during ? [] : ["PAUSED"])];
+    for (let tries = 0; !run; tries++) {
+      run = await lab.waitFor(runId, (r) => stops.includes(r.state), 1_500).catch((error: Error) => {
+        // The application is being started again.
+        if (!task.during || tries > 30 || /after \d+ s$/.test(error.message)) throw error;
+        return pause(2_000);
+      });
+    }
   } catch (error) {
     trouble = (error as Error).message;
     await lab.must("postCancelAgentRun", { runId });
@@ -387,6 +479,7 @@ async function perform({ task, id }: (typeof jobs)[number]) {
   }
   const seconds = Math.round((Date.now() - at) / 1000);
   await during;
+  clearInterval(deciding);
   const work = await lab.must("getRunWork", { id: runId });
   const runs = [runId, ...work.tasks.map((t: any) => t.runId).filter(Boolean)];
   const tools = (await Promise.all(runs.map((r) => lab.must("getAgentRun", { id: r })))).flatMap((r) => r.toolExecutions.map((e: any) => ({ runId: r.run.id, toolId: e.toolId, state: e.state, input: JSON.stringify(e.input), failure: e.failureCode ?? null })));
@@ -396,12 +489,22 @@ async function perform({ task, id }: (typeof jobs)[number]) {
   fill(task, copy);
   let judged: Judged;
   let changed: string[] = [];
+  let delivered: string | null = null;
   try {
     if (patch) {
       git(copy, "init", "-q");
       writeFileSync(join(WORK, `${id}.patch`), (await lab.must("getPatch", { id: patch.id })).body);
       changed = git(copy, "apply", "--numstat", join(WORK, `${id}.patch`)).trim().split("\n").filter(Boolean).map((l) => l.split("\t")[2]);
       git(copy, "apply", "--whitespace=nowarn", join(WORK, `${id}.patch`));
+    }
+    if (patch && isWorkspace(task.base)) {
+      // What counts is what arrives: the approved patch as a branch of the repository.
+      await lab.must("postPatchDecision", { patchId: patch.id, sha256: patch.patchSha256, approve: true });
+      const { branch } = await lab.must("postDeliverPatch", { patchId: patch.id, sha256: patch.patchSha256 });
+      const source = join(WORK, id);
+      if (git(source, "status", "--porcelain")) throw new Error("The repository's own files were changed.");
+      for (const path of changed) if (git(source, "ls-tree", branch, "--", path) ? git(source, "show", `${branch}:${path}`) !== readFileSync(join(copy, path), "utf8") : existsSync(join(copy, path))) throw new Error(`${path} on ${branch} is not what was approved.`);
+      delivered = branch;
     }
     judged = task.judge(copy, { answer: work.session.result?.summary ?? "", changed, tools });
   } catch (error) {
@@ -413,7 +516,7 @@ async function perform({ task, id }: (typeof jobs)[number]) {
   spent += u.costMicroUsd;
   const success = run.state === (task.expect ?? "COMPLETED") && judged.ok && !trouble;
   results.push({
-    id, task: task.name, kind: task.kind, runId, state: run.state, reason: run.blockedDetail ?? run.failureDetail ?? null, trouble, success, judged, seconds, usage: u, changed,
+    id, task: task.name, kind: task.kind, runId, state: run.state, reason: run.blockedDetail ?? run.failureDetail ?? null, trouble, success, judged, delivered, seconds, usage: u, changed,
     verification: work.session.result?.verification ?? null, rejectedCompletions: work.session.rejectedCompletions, models: work.models,
     toolCounts: Object.fromEntries([...new Set(tools.map((t) => t.toolId))].map((id) => [id, tools.filter((t) => t.toolId === id).length])),
     failedTools: tools.filter((t) => t.state !== "SUCCEEDED").map((t) => `${t.toolId} ${t.state} ${t.failure ?? ""}`.trim()),
@@ -437,9 +540,10 @@ try {
   for (const job of jobs.filter((j) => j.task.timed)) await perform(job);
 } finally {
   await lab.close();
+  meter!.close();
 }
 const good = results.filter((r) => r.success).length;
-console.log(`${good} of ${results.length} succeeded (${Math.round((100 * good) / results.length)}%), $${(spent / 1e6).toFixed(3)}. Completed but judged wrong: ${results.filter((r) => r.state === "COMPLETED" && !r.success).map((r) => r.id).join(", ") || "none"}.\n${out}`);
+console.log(`${good} of ${results.length} succeeded (${Math.round((100 * good) / results.length)}%), $${(spent / 1e6).toFixed(3)}. Completed but judged wrong: ${results.filter((r) => r.state === "COMPLETED" && !r.success).map((r) => r.id).join(", ") || "none"}.\n${out}\nLedger: $${(spentSoFar(ledger) / 1e6).toFixed(3)} of $${LEDGER_LIMIT / 1e6}, ${meter!.refused()} calls refused.`);
 // Nothing in it but copies and the lab's own database; the results are in `out`.
 rmSync(WORK, { recursive: true, force: true });
 process.exit(0);

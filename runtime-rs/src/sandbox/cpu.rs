@@ -143,6 +143,10 @@ impl CpuLimit {
         account.held = still;
         self.0.settle(&mut account);
     }
+
+    pub fn is_held(&self) -> bool {
+        lock(&self.0.now).held
+    }
 }
 
 /// Cores for each, given `(wants, cap)`. Who wants little leaves the rest to

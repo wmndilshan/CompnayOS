@@ -39,6 +39,15 @@ fn main() {
             println!("slept {ms}");
         }
 
+        // Works without writing anything, for N milliseconds.
+        "spin" => {
+            let length = std::time::Duration::from_millis(arg_u64(&args, 2, 1_000));
+            let began = std::time::Instant::now();
+            while began.elapsed() < length {
+                std::hint::spin_loop();
+            }
+        }
+
         // Spawns a REAL child which spawns a REAL grandchild, all three then
         // sleeping. Prints the three pids on stdout, one per line, so a test
         // can verify each one independently via /proc and signal(0).

@@ -314,8 +314,8 @@ impl GitDiff {
         // Paths whose CONTENT may appear. A secret-shaped file is reported in
         // the summary but excluded here, so its bytes never reach the patch,
         // the durable record, or a review context (§50).
-        let includable: Vec<&DiffFile> =
-            files.iter().filter(|f| !is_secret_path(&f.path)).collect();
+        let (secret, includable): (Vec<&DiffFile>, Vec<&DiffFile>) =
+            files.iter().partition(|f| is_secret_path(&f.path));
         if includable.is_empty() {
             return Ok(String::new());
         }
@@ -332,13 +332,17 @@ impl GitDiff {
             // binary files are recorded as metadata with `binary: true` and
             // their bytes are not carried. (There is no `--no-binary` flag —
             // omission is the mechanism, verified against a real git.)
+            //
+            // What is left out is named, and not what is shown: a command line
+            // has room for a few hundred names and a change can have more.
             let mut args = vec!["HEAD".to_string(), "-M".to_string(), "--".to_string()];
-            for file in &includable {
-                args.push(file.path.clone());
-                // A rename's OLD path must also be named, or git emits nothing
-                // for it.
-                if let Some(previous) = &file.previous_path {
-                    args.push(previous.clone());
+            if !secret.is_empty() {
+                args.push(".".to_string());
+            }
+            for file in &secret {
+                // With a rename's OLD path, or it would appear as a deletion.
+                for path in [Some(&file.path), file.previous_path.as_ref()] {
+                    args.extend(path.map(|p| format!(":(exclude,literal){p}")));
                 }
             }
 
@@ -940,6 +944,29 @@ mod tests {
         // slice needs in order to detect the conflict.
         assert_eq!(pa["baseCommit"], pb["baseCommit"]);
         assert_eq!(test_support::hash_tree(&f.repo), before);
+    }
+
+    /// More files than a command line has room for, and a secret among them.
+    #[tokio::test]
+    async fn a_change_of_many_files_is_one_patch_without_the_secret_ones() {
+        let f = fixture();
+        let ctx = make_worktree(&f, "many").await;
+        let tree = f.worktree("many");
+        for n in 0..700 {
+            std::fs::write(tree.join(format!("made *{n}.txt")), format!("{n}\n")).unwrap();
+        }
+        std::fs::write(tree.join(".env"), "KEY=not-for-anybody\n").unwrap();
+        let out = GitDiff::new(f.runner.clone())
+            .execute(
+                &ctx,
+                serde_json::json!({ "worktreeId": "many", "includePatch": true }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["files"].as_array().unwrap().len(), 701);
+        let patch = out["patch"].as_str().unwrap();
+        assert_eq!(patch.matches("\n+++ ").count(), 700);
+        assert!(!patch.contains("not-for-anybody"));
     }
 
     /// A clean worktree really reports clean, and a modified one does not.

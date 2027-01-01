@@ -98,6 +98,8 @@ pub struct ProcessOutcome {
     pub stderr_bytes: u64,
     pub duration_ms: u64,
     pub termination: Termination,
+    /// It was ended before its time limit, because it did nothing any more.
+    pub stalled: bool,
 }
 
 impl ProcessOutcome {
@@ -122,15 +124,44 @@ impl std::fmt::Display for SpawnFailed {
     }
 }
 
+/// A check that does nothing for so long waits for something that will not come,
+/// such as a connection a failed test left open. Its whole time limit would be
+/// lost. Longer than any silence an installation is allowed.
+const STALLED_AFTER: Duration = Duration::from_secs(90);
+/// Cores: below this, servers that only wait for work count as doing nothing.
+const STALLED_BELOW: f64 = 0.02;
+
 #[derive(Debug, Clone)]
 pub struct ProcessSupervisor {
     term_grace: Duration,
+    stalled_after: Duration,
+}
+
+/// Returns when nothing in the sandbox has used the processor and nothing was
+/// written for `after`. Time in which the sandbox was made to stand still, and
+/// a sandbox that waits for a network, do not count.
+async fn stalled(sandbox: &crate::sandbox::PreparedSandbox, live: &Feed, after: Duration) {
+    let now = || (sandbox.used().1, live.written());
+    let (mut mark, mut since) = (now(), Instant::now());
+    loop {
+        tokio::time::sleep(after / 30).await;
+        let (seconds, written) = now();
+        if written != mark.1
+            || sandbox.is_held()
+            || seconds - mark.0 > STALLED_BELOW * after.as_secs_f64()
+        {
+            (mark, since) = ((seconds, written), Instant::now());
+        } else if since.elapsed() >= after {
+            return;
+        }
+    }
 }
 
 impl Default for ProcessSupervisor {
     fn default() -> Self {
         Self {
             term_grace: DEFAULT_TERM_GRACE,
+            stalled_after: STALLED_AFTER,
         }
     }
 }
@@ -145,7 +176,18 @@ impl ProcessSupervisor {
     /// differs, so what a test proves is what production does.
     #[cfg(test)]
     pub fn with_term_grace(term_grace: Duration) -> Self {
-        Self { term_grace }
+        Self {
+            term_grace,
+            stalled_after: STALLED_AFTER,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn stalled_after(self, stalled_after: Duration) -> Self {
+        Self {
+            stalled_after,
+            ..self
+        }
     }
 
     /// Runs an approved process to completion, cancellation, or timeout.
@@ -306,6 +348,7 @@ impl ProcessSupervisor {
                     } else {
                         Termination::Exited
                     },
+                    stalled: false,
                 });
             }
         };
@@ -341,7 +384,16 @@ impl ProcessSupervisor {
             Finished(std::process::ExitStatus),
             Cancelled,
             TimedOut,
+            Stalled,
         }
+        let stall = async {
+            match (sandbox, &live) {
+                (Some(sandbox), Some(live)) if !sandbox.has_gate() => {
+                    stalled(sandbox, live, self.stalled_after).await
+                }
+                _ => std::future::pending().await,
+            }
+        };
         let stop = tokio::select! {
             result = child.wait() => match result {
                 Ok(status) => Stop::Finished(status),
@@ -349,8 +401,10 @@ impl ProcessSupervisor {
             },
             _ = cancel.cancelled() => Stop::Cancelled,
             _ = tokio::time::sleep(timeout) => Stop::TimedOut,
+            _ = stall => Stop::Stalled,
         };
 
+        let stalled = matches!(stop, Stop::Stalled);
         let (status, termination) = match stop {
             Stop::Finished(status) => {
                 let termination = if status.signal().is_some() {
@@ -365,7 +419,7 @@ impl ProcessSupervisor {
                 self.terminate_tree(group, &mut child).await,
                 Termination::Cancelled,
             ),
-            Stop::TimedOut => (
+            Stop::TimedOut | Stop::Stalled => (
                 self.terminate_tree(group, &mut child).await,
                 Termination::TimedOut,
             ),
@@ -412,6 +466,7 @@ impl ProcessSupervisor {
             stderr_bytes,
             duration_ms: started.elapsed().as_millis() as u64,
             termination,
+            stalled,
         })
     }
 

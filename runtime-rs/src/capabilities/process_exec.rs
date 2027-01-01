@@ -813,12 +813,22 @@ impl Capability for ProcessExec {
             Termination::Cancelled => Err(CapabilityError::cancelled()),
             Termination::TimedOut => Err(CapabilityError::new(
                 ErrorCode::TimedOut,
-                format!(
-                    "process {} exceeded its effective timeout of {}ms and its process tree was terminated",
-                    approved.alias,
-                    effective.as_millis()
-                ),
-            )),
+                if outcome.stalled {
+                    format!(
+                        "{} did nothing for a while and was stopped after {} s: something keeps it waiting, such as a connection, server or timer that is still open, or a lock",
+                        approved.alias,
+                        outcome.duration_ms / 1_000
+                    )
+                } else {
+                    format!(
+                        "process {} exceeded its effective timeout of {}ms and its process tree was terminated",
+                        approved.alias,
+                        effective.as_millis()
+                    )
+                },
+            )
+            // What it printed shows how far it got.
+            .with_output(result)),
         }
     }
 }

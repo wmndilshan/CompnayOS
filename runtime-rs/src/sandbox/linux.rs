@@ -192,6 +192,15 @@ impl PreparedSandbox {
         }
     }
 
+    /// Whether it stands still because it was made to.
+    pub fn is_held(&self) -> bool {
+        self.cpu.as_ref().is_some_and(CpuLimit::is_held)
+    }
+
+    pub fn has_gate(&self) -> bool {
+        self.gate.is_some()
+    }
+
     /// The most memory it has held, and the processor time it has used so far.
     pub fn used(&self) -> (u64, f64) {
         self.cgroup.as_ref().map_or((0, 0.0), |c| c.used())

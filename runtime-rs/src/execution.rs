@@ -718,8 +718,9 @@ impl Engine {
                 // `tokio::time::timeout` below had cut it off. Mapping this to
                 // Failed would mean the same cause reported two different
                 // statuses depending on which check won the race.
-                Ok(Err(err)) if err.code == ErrorCode::TimedOut => {
-                    (Status::TimedOut, None, Some(err.into()))
+                Ok(Err(mut err)) if err.code == ErrorCode::TimedOut => {
+                    let output = err.output.take();
+                    (Status::TimedOut, output, Some(err.into()))
                 }
                 Ok(Err(err)) => {
                     // The capability's own honest opinion about whether THIS

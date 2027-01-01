@@ -542,7 +542,12 @@ class Drive {
     // A reviewer's worktree holds someone else's patch, which was checked already.
     if (session.repositoryId && !isReview(session)) {
       if (history.some((e) => e.toolId === "terminal.exec")) await deps.closeTerminals(this.runId);
-      const before = await deps.capture(this.runId);
+      const tooLarge = (error: Error) => {
+        if (/PATCH_TOO_LARGE/.test(error.message)) return error.message;
+        throw error;
+      };
+      const before = await deps.capture(this.runId).catch(tooLarge);
+      if (typeof before === "string") return refuse(`${before}. Output of builds and installations does not belong in the change: name it in .gitignore or remove it.`);
       if (before) {
         patchId = before.id;
         const overstepped = await deps.overstepped(this.runId, this.agent, before.files);

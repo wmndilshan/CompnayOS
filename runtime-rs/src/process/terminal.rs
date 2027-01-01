@@ -148,6 +148,7 @@ pub async fn run(
     let _ = tokio::time::timeout(Duration::from_secs(2), reader).await;
 
     Ok(ProcessOutcome {
+        stalled: false,
         exit_code: status.and_then(|s| s.code()),
         signal: status.and_then(|s| s.signal()),
         // Not kept: people type and see things in a terminal that belong in no record.
