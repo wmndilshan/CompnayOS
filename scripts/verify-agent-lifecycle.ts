@@ -234,6 +234,9 @@ scripts.words = (a) => [{ calls: [read("words.js")] }, { calls: [["file_edit", {
 const wrong = (a: Asked) => /^\+.*UNSAFE/m.test(a.objective);
 scripts.review = (a) => {
   if (/\[\[breakoff\]\]/.test(a.objective) && !/brokeOff/.test(seenReviews)) { seenReviews += "brokeOff"; return { calls: [["escalate", { reason: "cannot" }]] }; }
+  if (/\[\[chatty\]\]/.test(a.objective) && a.turn === 0) return { calls: [["message_send", { to: lab.agents.Solo, content: "a word from the reviewer" }]] };
+  if (/\[\[chatty\]\]/.test(a.objective) && a.turn === 1) return { calls: [["git_diff", {}]], delayMs: 6_000 };
+  if (/\[\[chatty\]\]/.test(a.objective)) a = { ...a, turn: a.turn - 1 };
   return [{ calls: [["git_diff", {}]] }, { calls: [["review_submit", { verdict: wrong(a) ? "REJECTED" : "APPROVED", findings: wrong(a) ? "auth/login.js:1 lets everyone in." : "It is right." }]] }, { calls: [finish("Reviewed.")] }][a.turn] as Turn;
 };
 let seenReviews = "";
@@ -280,6 +283,17 @@ check("a review that breaks off goes to someone else", async () => {
   assert.equal(end.state, "COMPLETED", `${end.blockedDetail} ${JSON.stringify(tasks)}`);
   assert.deepEqual(tasks.map((t: { state: string }) => t.state), ["REPLACED", "DONE"]);
   assert.notEqual(tasks[0].agentId, tasks[1].agentId);
+});
+
+scripts.chatty = (a) => scripts.breakoff({ ...a, turn: Math.min(a.turn, 2) });
+check("a reviewer who writes to the author meanwhile does not stop the work", async () => {
+  const id = await run("chatty");
+  const end = await lab.waitFor(id, settled, 90);
+  const w = await work(id);
+  assert.match(JSON.stringify(w.conversation), /a word from the reviewer/);
+  assert.equal(end.state, "COMPLETED", `${end.blockedDetail} ${JSON.stringify(w.conversation.slice(-3))}`);
+  assert.equal(w.session.rejectedCompletions, 0, "its work was never refused");
+  assert.equal(w.tasks.length, 1);
 });
 
 // The author's first try is rejected by the script above, because it says UNSAFE.

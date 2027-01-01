@@ -601,7 +601,8 @@ class Drive {
     if (isReview(this.session) && !history.some((e) => e.toolId === "review.submit" && e.state === "SUCCEEDED")) return "Give your verdict with review_submit first.";
     const tasks = new Map((await org.tasks(this.runId)).map((t) => [t.id, t]));
     if (!tasks.size) return null;
-    const open = [...tasks.values()].filter((t) => t.state === "PENDING" || t.state === "RUNNING");
+    // The review of its own patch was asked for by the runtime: `finish` waits for that.
+    const open = [...tasks.values()].filter((t) => t.reviewOf !== this.runId && (t.state === "PENDING" || t.state === "RUNNING"));
     if (open.length) return `These tasks are not done: ${open.map((t) => t.id).join(", ")}. Use wait_for_team.`;
     const integrated = history.filter((e) => e.toolId === "task.integrate" && e.state === "SUCCEEDED").flatMap((e) => e.input.taskIds as unknown as string[]);
     for (const id of integrated) integrated.push(...[...tasks.values()].filter((t) => t.replaces === id).map((t) => t.id)); // grows while it is walked
