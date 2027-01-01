@@ -4,10 +4,34 @@ State of 1 January 2027. Measured on one Linux desktop: 4 cores, 7.7 GiB of memo
 a spinning disk, other programs open. Numbers are from single machines and small
 samples; treat them as indications. Raw logs are not in the repository.
 
-The numbers that need a paid model (tasks, teams, reviews) are from the phase before
-and were **not** measured again after the changes below. Everything else is new.
+The numbers that need a paid model (tasks, teams, reviews) are from two phases before
+and were **not** measured again. "The workspace" and "Checks" are new; the rest is from
+the phase before.
+
+## The workspace
+
+With a scripted model and real programs: this shows what the runtime does, and nothing
+about how well a model works with it.
+
+| What | Measured |
+|---|---|
+| A key in a terminal until it is shown, through the app (development server) | 16–17 ms median, 20–22 ms p95 |
+| A key in the editor until it is on the screen, 2,000-line file | production build: 22 ms median, 27 ms p95; development server: 16 and 54 ms |
+| Studio open until the code is shown | 8.9 s in the production build, first visit, on this spinning disk; not looked into |
+| Installing, by ecosystem | npm 0.7–2.2 s, pnpm 2 s, Python 5.6 s, Cargo 1.1 s, Go 1.8 s; small projects |
+| Terminal with PostgreSQL, Redis, an API and a worker, until ready | 1.9 s |
+| The whole workflow with those services, through two crashes, to the local branch | passes in 50 s |
+
+Bombs inside a terminal (processes, memory, disk, processor, output) and inside a service
+(processes, memory), in a virtual machine with 2 cores and 2.7 GB: all seven were held
+in their limits, nothing was left behind, and another terminal went on answering in 4–6 ms
+(median), 48 ms at worst at p95, 160 ms at most. A first try found that one memory bomb kept later
+terminals from opening on a small machine; that is corrected.
 
 ## Many heavy programs at once
+
+Repeated after the changes of this phase: 20 programs of 400 MB at once, twice, 40 of 40
+finished; at least 1,535 MB stayed free (machine with 2.7 GB). The table is from before.
 
 Measured in a disposable virtual machine with 2 cores and 2 GB of memory, each line
 twice. "Before" is the worker of commit `534ced4`.
@@ -95,18 +119,22 @@ the 120 s limit of one call; finished batches are kept.
 
 | Check | Result |
 |---|---|
-| `cargo test` | 391 passed, 6 left out on purpose (they exhaust the host) |
-| Those 6, in a disposable virtual machine | 3 rounds, all passed; the login session and other processes were not touched. Run before the temporary PostgreSQL was added |
-| `npm test`, control plane | 804 passed, 3 skipped |
+| `cargo test`, with the real package registries | 406 passed, 6 left out on purpose (they exhaust the host) |
+| Those 6, in a disposable virtual machine | 9 rounds. Once a test failed because the space of a deleted file was counted as free too late; the test now waits for it, and the last 6 rounds passed. The login session was not touched |
+| `eval-hostile-sessions.ts`, in the same machine | 7 of 7 bombs contained |
+| `npm test`, control plane | 814 passed, 3 skipped |
 | `npm test`, scripts | 183 passed, 12 failed. The same 12 fail on the first commit |
-| `verify-agent-lifecycle.ts` | 27 of 27, on the embedded database and on PostgreSQL 14 |
+| `verify-workbench.ts`, `verify-environment.ts` | 12 of 12 and 5 of 5, on the embedded database |
+| `verify-agent-lifecycle.ts` | 30 of 30, on the embedded database and on PostgreSQL 14 |
 | `verify-trust-boundary.ts` | 21 of 21, on both |
 | `verify-postgres.ts` | 8 of 8: migrations, claims, leases, budgets, retention, a killed server |
 | `verify-backup.ts` | 4 of 4 on PostgreSQL and on the embedded database: backup, lost database, restore, work goes on |
 | `verify-publishing.ts` | 9 of 9, against a stand-in for GitHub |
 | `verify-service.ts` | Two agents at once, each check with a PostgreSQL of its own |
+| Retrieval | The same numbers as in the table above, to the last place |
+| Production build in a browser | Run page, repositories and Studio work |
 | Type check, clippy, build | Clean |
-| ESLint | 3 errors and 4 warnings, older than this work |
+| ESLint | 3 errors and 5 warnings, in files this work did not touch |
 
 ## Known limitations
 
@@ -116,14 +144,18 @@ the 120 s limit of one call; finished batches are kept.
 - **Sandbox:** the processor limit holds on average, and nothing limits the speed of the disk. The sum of written files is measured a hundred times a second, so a program can pass it for a moment. See [sandbox-security.md](sandbox-security.md).
 - **Credentials:** backups from before the key was moved out of the database still hold the old key. Replace credentials stored then.
 - **Publishing:** GitHub only, at most 200 files and 2 MiB a change, no links or submodules.
-- **Environments:** no installing of dependencies over the network, PostgreSQL as the only service, no interactive terminal. Python uses the repository's own `.venv`, which must match the worker's Python version.
-- **Delegation** is three levels deep at most; no level has a budget of its own.
+- **Packages:** one project at the top of the repository; no pnpm 12; registries without a password only.
+- **Terminals** end with the worker, and what is typed is not recorded. Programs in them can read secrets that were committed.
+- **Small machines:** a check that once used nearly all its memory is taken to need that again. If the machine can never give that much, it is refused with `RESOURCE_BUSY` until the command changes.
+- **Debugging** is a debugger in a terminal (`node inspect` was tried). There are no breakpoints in the editor.
+- **Delegation** is three levels deep at most. A part's budget can be passed by one model call for each agent in it.
 
 ## Not verified
 
 - Windows and macOS: nothing was run there.
 - GitHub itself. The stand-in answers as GitHub documents it.
 - Agents with real models after the changes of this phase: success rate, team speed, cost.
+- Agents with real models using terminals, packages and services.
 - The 558 s team mission of the phase before was not reproduced to its end.
 - Edits on the 70,000-file repository with meaning switched on.
 - Embedding models larger than the local one.

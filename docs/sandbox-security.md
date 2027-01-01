@@ -276,6 +276,7 @@ control plane names a **profile**; the profile decides the limits.
 | `READ_ONLY_ANALYSIS` *(default)* | 512 MiB | 64 | Deny |
 | `TEST` | 2 GiB | 512 | Deny |
 | `SCRIPT` | 512 MiB | 64 | Deny |
+| `TERMINAL` | 1 GiB | 512 | Deny |
 | `LANGUAGE_SERVER` *(worker only)* | 1.5 GiB | 64 | Deny |
 
 `SCRIPT` runs what an agent wrote: the worktree is readable, and only a private
@@ -299,6 +300,11 @@ egress, and an unused permission path with no test behind it is a security
 surface for nothing. The **type cannot express permission** — when a real caller
 needs it, it arrives with its own allowlist design.
 
+Installing packages is that caller, and it still gets no network: one proxy on the
+sandbox's own loopback, answered by the worker, which connects to the allowed
+registries and nothing else (`sandbox/gate.rs`, [rust-execution-runtime.md §5.10](rust-execution-runtime.md)).
+Checks, scripts, services and terminals never have it.
+
 ### 8.4 Processor time without the `cpu` controller
 
 One thread of the worker looks at every sandbox each 5 ms. It reads the time the
@@ -309,6 +315,7 @@ it is ahead of its share. The program cannot refuse or read past either
 - All sandboxes together get the machine's cores less one half, or `EXECUTION_RUNTIME_CPU_CORES`. They share it by what each one wants.
 - One sandbox gets two cores at most; under `TEST` it may use all that is there.
 - The limit holds **on average**. Between two looks a group can get ahead by what the cores do in 5 ms; it pays that back at once.
+- Against the kernel's own quota (`cpu.max`, needs root), two endless loops limited to one core, in a virtual machine: 1.00 cores on average with either. In windows of 100 ms this limit stayed between 0.94 and 1.06 (p5–p95), at most 1.10; the quota between 0.98 and 1.02, at most 1.04.
 - If the worker dies, its sandboxes die with it. If the two files cannot be used, the sandbox is refused.
 
 ### 8.4a What the machine has promised

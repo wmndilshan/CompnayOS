@@ -58,6 +58,9 @@ export EXECUTION_RUNTIME_TYPESCRIPT="$PWD/node_modules/typescript/lib"
 export EXECUTION_RUNTIME_EMBEDDINGS=/path/to/potion-code-16M-v2
 # Optional: checks that need a PostgreSQL get one of their own (the folder with initdb)
 export EXECUTION_RUNTIME_POSTGRES=/usr/lib/postgresql/16/bin
+# Optional: the same for Redis, and installing packages from these registries
+export EXECUTION_RUNTIME_REDIS=/usr/bin/redis-server
+export EXECUTION_RUNTIME_REGISTRIES=npm,pypi,crates,go
 npm run runtime:rust
 ```
 
@@ -74,6 +77,7 @@ To let agents work: add a provider key, register a repository (console → Repos
 | `node --experimental-strip-types scripts/verify-agent-lifecycle.ts` | Runs, recovery and missions with a scripted model |
 | `node --experimental-strip-types scripts/verify-publishing.ts` | Pull requests and merges against a stand-in for GitHub |
 | `node --experimental-strip-types scripts/verify-service.ts` | Checks with a temporary PostgreSQL |
+| `node --experimental-strip-types scripts/verify-workbench.ts`, `verify-environment.ts` | Terminals, Studio, hand-back; a project with packages and services from start to finish |
 | `node --experimental-strip-types scripts/verify-postgres.ts`, `verify-backup.ts` | Control plane on a real PostgreSQL; backup and restore |
 | `node scripts/backup.mjs create\|check\|restore <folder>` | Backup and restore ([how](docs/agent-runtime.md#backup-and-restore)) |
 | `node --experimental-strip-types scripts/eval-agents.ts` | Real models on real tasks (costs a little money) |

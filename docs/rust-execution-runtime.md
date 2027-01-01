@@ -251,6 +251,7 @@ holds. Nothing about readiness is faked.
 | `test.effect-counter` | 1 | `NON_IDEMPOTENT` (**test seam**) | Atomically increments a counter in a workspace-scoped file — a real, observable side effect, existing solely to *prove* duplicate suppression: if dedup fails, the counter says so, and no assertion about response counts can paper over it. |
 
 | `process.exec` | 1 | `NON_IDEMPOTENT` | Runs ONE allowlisted executable with structured argv under real process-group supervision — added in **Slice 13**, see §18 |
+| `environment.prepare` | 1 | `NON_IDEMPOTENT` | Installs what a lock file names, for lending read-only — see §5.10 |
 | `git.worktree.create` | 1 | `NON_IDEMPOTENT` | Creates one isolated detached worktree beneath the runtime-owned root — **Slice 14**, see §19 |
 | `git.worktree.remove` | 1 | `NON_IDEMPOTENT` | Removes one worktree after four independent containment checks — **Slice 14** |
 | `git.worktree.reconcile` | 1 | `PURE` | Reports the worktrees Git actually has, so an uncertain outcome is resolved by observation rather than by re-running an effect |
@@ -263,12 +264,12 @@ holds. Nothing about readiness is faked.
 **Slice 12 added no effectful capability. Slice 13 added exactly one:**
 `process.exec`. **Slice 14 added exactly two more:** the worktree
 create/remove pair. `code.edit` came later. The effectful production surface is
-therefore exactly `process.exec`, `code.edit`, `git.worktree.create`,
+therefore exactly `process.exec`, `environment.prepare`, `code.edit`, `git.worktree.create`,
 `git.worktree.remove` and `git.branch.create` — an
 enumerable list a test asserts against, so a new effectful capability requires
 a deliberate, reviewed edit.
 
-No git **write** to an existing branch or a remote, no network, no MCP, no deployment,
+No git **write** to an existing branch or a remote, no network except to package registries (§5.10), no MCP, no deployment,
 no email. There is no `git.push`, `git.commit`, `git.merge`, `git.resetHard`,
 `git.clean`, `git.remote.setUrl` or `git.patch.apply` — and they are not
 filtered out at runtime, they are *unrepresentable*: `GitCommand` is an enum
@@ -571,7 +572,30 @@ repository's own `.venv`, which the worktree can read and never write; nothing i
 installed for it. The interpreter is the one found when the worker started, not the
 one in `.venv`, so both must be the same Python version. Bash stays scripts only.
 
-There is no interactive terminal: `terminal.exec` has no adapter.
+### 5.10 Terminals and `environment.prepare`
+
+**Terminals** are `process.exec` with the program `shell`, the `TERMINAL` profile and a
+`terminal` size (`process/terminal.rs`). Only a worktree of a registered repository can
+have one. Keys and sizes come through the `Input` call, output through `Watch`, which
+repeats what it still has and says how many bytes are gone. So a caller that was away
+knows exactly what it missed. Terminals have eight places of their own and do not use up those of
+other work. Each has 256 MiB set aside and may use more up to its limit. An earlier
+terminal's use does not count, or one bomb would keep the next from opening.
+
+**`environment.prepare`** (`capabilities/dependencies.rs`) installs what a lock file names.
+
+1. The package manager runs in a sandbox that sees the manifest and the lock file, not
+   the code. Its only way out is a proxy of the worker (`sandbox/gate.rs`) to the
+   registries in `EXECUTION_RUNTIME_REGISTRIES`, port 443, no private addresses. No code
+   of a package runs, and for Python only ready-built packages are taken.
+2. Install scripts run only if the repository allows them, in a second step without any
+   network. Changing that setting makes the environment anew.
+
+The result is kept beside the store, per repository and lock file, and lent read-only. npm, pnpm up to 10, pip, Cargo and Go
+work. pnpm 12 does not: it insists on a lock in `/tmp`, which the sandbox does not give.
+
+**Limit:** the proxy does not look into the encrypted connection. It checks the host a
+program asks for, not what it says inside. That is why no package code runs in step 1.
 
 ---
 
@@ -725,6 +749,8 @@ EXECUTION_RUNTIME_WORKSPACES=ws-main=/abs/path,ws-other=/abs/other
 EXECUTION_RUNTIME_MAX_CONCURRENCY=8
 EXECUTION_RUNTIME_CPU_CORES=3.5           # Rust only; cores all sandboxes share. Default: all less one half
 EXECUTION_RUNTIME_POSTGRES=/usr/lib/postgresql/16/bin   # Rust only; optional, see §18.2
+EXECUTION_RUNTIME_REDIS=/usr/bin/redis-server           # Rust only; optional, see §18.2
+EXECUTION_RUNTIME_REGISTRIES=npm,pypi,crates,go         # Rust only; default none, see §5.10
 
 # Durable execution records (Slice 10, §14). BOTH runtimes read these.
 EXECUTION_RUNTIME_STORE=/abs/path/execution-records.sqlite3
@@ -1598,9 +1624,10 @@ interface ProcessExecPayload {
   timeoutMs?: number;           // MIN(this, execution deadline) applies
   stdoutLimitBytes?: number;
   stderrLimitBytes?: number;
-  sandboxProfile?: string;      // READ_ONLY_ANALYSIS (default), TEST or SCRIPT
+  sandboxProfile?: string;      // READ_ONLY_ANALYSIS (default), TEST, SCRIPT or TERMINAL
   stdin?: string;               // at most 256 KiB; absent = closed
-  services?: string[];          // ["postgres"] or nothing; TEST only
+  services?: Service[];         // "postgres", "redis" or a program; TEST and TERMINAL only
+  terminal?: { cols, rows };    // only for the program `shell`, see §5.10
 }
 ```
 
@@ -1609,7 +1636,9 @@ Repositories), never by an agent. The check then finds an empty PostgreSQL in
 `DATABASE_URL` and the `PG…` variables. It starts inside the check's own sandbox and
 ends with it (`capabilities/service.rs`). The worker needs
 `EXECUTION_RUNTIME_POSTGRES`, the folder with `initdb`; without it such a check is
-refused. It takes the time to make a new database, on top of the check.
+refused. Redis works the same way (`EXECUTION_RUNTIME_REDIS`, `REDIS_URL`). A service can also
+be a program of the repository, `{name, program, args, port}`: it starts after the
+databases, and the check waits until its port answers. It takes the time to make a new database, on top of the check.
 
 **What is absent is part of the contract.** There is no `shell` flag, no raw
 command string, no `cpuTimeMs`, no `memoryMb`, no `networkAllowed`. The
