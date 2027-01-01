@@ -7,6 +7,7 @@
  *    node --experimental-strip-types scripts/eval-overload.ts <worker binary> [programs] [MB each] [CPU seconds each] */
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GrpcRustExecutionAdapter } from "../src/lib/os/infrastructure/grpc-execution-adapter.ts";
@@ -22,7 +23,7 @@ const until = process.cpuUsage().user + s * 1e6; let x = 0; while (process.cpuUs
 console.log(held.length, x > 0);`);
 const address = "127.0.0.1:59871";
 const worker = spawn(binary, [], { env: { ...process.env, EXECUTION_RUNTIME_ADDR: address, EXECUTION_RUNTIME_WORKSPACES: `w=${work}`, EXECUTION_RUNTIME_STORE: join(dir, "records.sqlite3"), EXECUTION_RUNTIME_EMBEDDINGS: "" }, stdio: ["ignore", "ignore", "inherit"] });
-await new Promise((r) => setTimeout(r, 1_500));
+for (let i = 0; i < 100 && !(await new Promise((r) => { const s = connect(59871, "127.0.0.1", () => { s.destroy(); r(true); }).on("error", () => r(false)); })); i++) await new Promise((r) => setTimeout(r, 100));
 const adapter = new GrpcRustExecutionAdapter({ address });
 const available = () => Number(/MemAvailable:\s+(\d+)/.exec(readFileSync("/proc/meminfo", "utf8"))![1]) / 1024;
 const quantile = (v: number[], q: number) => [...v].sort((a, b) => a - b)[Math.min(v.length - 1, Math.floor(v.length * q))];

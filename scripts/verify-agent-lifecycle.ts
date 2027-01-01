@@ -111,6 +111,17 @@ check("pause, message, resume: the agent goes on and has read the message", asyn
   assert.deepEqual(await lab.must("postResumeAgentRun", { runId: id, message: "use plus" }), { resumed: true, state: "EXECUTING" });
   assert.equal((await lab.waitFor(id, settled)).state, "COMPLETED");
 });
+scripts.silent = () => ({ calls: [finish("Too late.")], delayMs: 20_000 });
+check("a run can be paused before its model has said anything", async () => {
+  const id = await run("silent");
+  await lab.waitFor(id, (r) => r.state !== "QUEUED" && r.state !== "PREPARING" && r.state !== "RESOLVING_CONTEXT");
+  await pause(1_500);
+  await lab.must("postPauseAgentRun", { runId: id });
+  await lab.waitFor(id, (r) => r.state === "PAUSED", 15);
+  assert.ok((await work(id)).usage.modelCalls <= 1, "the model is not asked again and again");
+  await lab.must("postCancelAgentRun", { runId: id });
+});
+
 check("takeover parks the run under a person until it is given back", async () => {
   const id = await run("steer");
   await lab.waitFor(id, (r) => r.state === "EXECUTING");
@@ -313,10 +324,31 @@ check("a part of a mission can be split again, and every level is reviewed", asy
   assert.equal(end.state, "COMPLETED", `${end.blockedDetail} ${JSON.stringify(w.tasks)}`);
   const inner = await work(w.tasks[0].runId);
   assert.equal(inner.tasks[0].agent, "Nia");
-  for (const level of [w, inner]) {
-    assert.equal(level.tasks.length, 2);
-    assert.ok(!["Lead", "Sub", "Nia"].includes(level.tasks[1].agent), `${level.tasks[1].agent} took part in the work`);
+  assert.equal(w.tasks.length, 4, "the lead's run shows the parts on all levels");
+  for (const run of [id, w.tasks[0].runId]) {
+    const level = w.tasks.filter((t: { coordinatorRunId: string }) => t.coordinatorRunId === run);
+    assert.equal(level.length, 2);
+    assert.ok(!["Lead", "Sub", "Nia"].includes(level[1].agent), `${level[1].agent} took part in the work`);
   }
+});
+
+const PART = 40_000; // micro-dollars
+scripts.giver = (a) => (a.turn === 0 ? { calls: [["task_assign", { agentId: lab.agents.Sub, title: "too much", objective: "x", acceptance: "x", budgetUsd: 999 }], ["task_assign", { agentId: lab.agents.Sub, title: "capped part", objective: "[[middle]] Look.", acceptance: "x", budgetUsd: PART / 1e6 }]] } : a.turn === 1 ? { calls: [["wait_for_team", {}]] } : { calls: [["escalate", { reason: "The part ran out of money." }]] });
+scripts.middle = (a) => (a.turn === 0 ? { calls: [["task_assign", { agentId: lab.agents.Nia, title: "more than mine", objective: "x", acceptance: "x", budgetUsd: 1 }], ["task_assign", { agentId: lab.agents.Nia, title: "deep", objective: "[[budget]] Look.", acceptance: "x" }]] } : { calls: [["wait_for_team", {}]] });
+check("a part cannot cost more than it was given, also through those it hands work to", async () => {
+  const id = await lab.start({ agentId: lab.agents.Lead, repositoryId, objective: "[[giver]] Look.", acceptance: "x" });
+  const end = await lab.waitFor(id, settled, 120);
+  const w = await work(id);
+  assert.deepEqual([end.state, end.blockedReason], ["BLOCKED", "NEEDS_HUMAN"], `${end.blockedDetail} ${JSON.stringify(w.tasks)}`);
+  const [part, deep] = w.tasks;
+  assert.deepEqual(w.tasks.map((t: { title: string; state: string }) => [t.title, t.state]), [["capped part", "FAILED"], ["deep", "FAILED"]]);
+  assert.match(JSON.stringify(w.conversation), /Nobody can give out more than they have/);
+  assert.match(JSON.stringify((await work(part.runId)).conversation), /Nobody can give out more than they have/);
+  assert.match(deep.summary, /BUDGET_EXHAUSTED: The budget of "capped part" is used up/);
+  const calls = (await work(deep.runId)).usage;
+  assert.ok(part.costMicroUsd >= PART && part.costMicroUsd < PART + (2 * calls.costMicroUsd) / calls.modelCalls, `${part.costMicroUsd} of ${PART}`);
+  assert.ok(part.costMicroUsd > deep.costMicroUsd, "the part's cost holds what is below it");
+  await lab.must("postCancelAgentRun", { runId: id });
 });
 
 let offered: string[] = [];
@@ -341,6 +373,18 @@ check("later runs are told what a person confirmed, and nothing else", async () 
   assert.match(await ask(), /\(pitfall\) Every function here is checked by node --test only\.$/m);
   await decide("CONFIRMED", "RETIRED");
   assert.doesNotMatch(await ask(), /Every function here/);
+});
+
+scripts.found = (a) => [{ calls: [["knowledge_propose", { kind: "convention", statement: "Only this mission knows about the numbers here.", evidence: "sum.js", paths: ["sum.js"] }]] }, { calls: [finish("Looked.")] }][a.turn] as Turn;
+scripts.repeat = (a) => ({ calls: [finish(a.objective.slice(-500))] });
+scripts.teach = (a) => (a.turn === 0 ? { calls: [assign("Dev", "find", "[[found]] Look.")] } : a.turn === 2 ? { calls: [assign("Dana", "use", "[[repeat]] Look.")] } : a.turn < 4 ? { calls: [["wait_for_team", {}]] } : { calls: [finish("Done.")] });
+check("what one agent finds out reaches colleagues of the same mission, marked as unconfirmed, and nobody else", async () => {
+  const id = await lab.start({ agentId: lab.agents.Lead, repositoryId, objective: "[[teach]] Look.", acceptance: "" });
+  const end = await lab.waitFor(id, settled, 90);
+  const { tasks } = await work(id);
+  assert.equal(end.state, "COMPLETED", `${end.blockedDetail} ${JSON.stringify(tasks)}`);
+  assert.match(tasks[1].summary, /Only this mission knows about the numbers here\. \[a colleague in this mission says so; nobody has confirmed it\]/);
+  assert.doesNotMatch((await lab.waitFor(await run("recall"), settled)).blockedDetail, /Only this mission/);
 });
 
 scripts.deliver = scripts.fix;

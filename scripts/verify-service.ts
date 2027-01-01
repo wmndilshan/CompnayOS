@@ -53,7 +53,7 @@ try {
   for (const name of DRIVER) cpSync(join("node_modules", name), join(lab.dir, "stock/node_modules", name), { recursive: true });
   const repositoryId = lab.repositories.stock;
   const command = { repositoryId, toolId: "test.run", program: "node", args: ["--test"] };
-  assert.equal((await lab.app.call("postRepositoryCommand", { ...command, services: ["redis"] }, { token: lab.owner }) as { ok: boolean }).ok, false, "an unknown service was accepted");
+  assert.equal((await lab.app.call("postRepositoryCommand", { ...command, services: ["mysql"] }, { token: lab.owner }) as { ok: boolean }).ok, false, "an unknown service was accepted");
   await lab.must("postRepositoryCommand", { ...command, services: ["postgres"] });
   const shown = (await lab.must("getRepositories", {})).find((r: { id: string }) => r.id === repositoryId).commands[0];
   assert.deepEqual(shown.services, ["postgres"]);
