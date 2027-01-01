@@ -79,9 +79,11 @@ To let agents work: add a provider key, register a repository (console → Repos
 | `node --experimental-strip-types scripts/verify-service.ts` | Checks with a temporary PostgreSQL |
 | `node --experimental-strip-types scripts/verify-workbench.ts`, `verify-environment.ts` | Terminals, Studio, hand-back; a project with packages and services from start to finish |
 | `node --experimental-strip-types scripts/verify-postgres.ts`, `verify-backup.ts` | Control plane on a real PostgreSQL; backup and restore |
+| `node --experimental-strip-types scripts/verify-upgrade.ts <copy of an older version>` | Updates an old installation in place. Overwrites that copy |
 | `node scripts/backup.mjs create\|check\|restore <folder>` | Backup and restore ([how](docs/agent-runtime.md#backup-and-restore)) |
 | `node --experimental-strip-types scripts/eval-agents.ts` | Real models on real tasks (costs a little money) |
 | `node --experimental-strip-types scripts/eval-reviews.ts` | Do reviewers find planted defects? (costs a little money) |
+| `node --experimental-strip-types scripts/eval-holdout.ts` | Is the code that real commits changed found? |
 | `npm run build` | Production build + migrate |
 | `npm run runtime:rust` | Start Rust execution worker |
 | `npm run runtime:rust:test` | Rust tests (includes isolation — use deliberately) |

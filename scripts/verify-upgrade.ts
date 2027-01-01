@@ -10,7 +10,7 @@
  *  The folder holds this version afterwards. */
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, renameSync, rmSync } from "node:fs";
+import { copyFileSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { AppClient } from "./app-client.ts";
@@ -20,6 +20,8 @@ import { migrate } from "./test-postgres.ts";
 const ROOT = resolve(import.meta.dirname, "..");
 const old = resolve(process.argv[2] ?? "");
 assert.notEqual(old, ROOT, "Name the folder with the older version.");
+const migrations = (root: string) => readdirSync(join(root, "migrations")).length;
+assert.ok(migrations(old) < migrations(ROOT), "The folder holds this version already, or one without an older schema.");
 process.chdir(old); // the application is started from here, before and after
 const { fakeModel, openLab, pause } = (await import(pathToFileURL(join(old, "scripts/agent-lab.ts")).href)) as typeof import("./agent-lab.ts");
 
@@ -49,7 +51,7 @@ const check = async (name: string, body: () => Promise<string | void>) => {
 try {
   const credential = await must("postCredential", { companyId: lab.companyId, name: "vault", provider: "github", kind: "token", fields: { token: "synthetic-token-123" } });
   const done = await run("Fix sum.");
-  assert.equal((await lab.waitFor(done, ended)).state, "COMPLETED");
+  assert.equal((await lab.waitFor(done, ended, 180)).state, "COMPLETED");
   const patch = (await must("getRunWork", { id: done })).patches[0];
   const late = await run("[[late]] Fix sum.");
   const edited = async () => (await must("getAgentRun", { id: late })).toolExecutions.some((e: { toolId: string; state: string }) => e.toolId === "file.edit" && e.state === "SUCCEEDED");

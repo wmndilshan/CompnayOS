@@ -1,12 +1,54 @@
 # Evaluation: results, missed targets and gaps
 
-State of 1 January 2027. Measured on one Linux desktop: 4 cores, 7.7 GiB of memory,
+State of 2 January 2027. Measured on one Linux desktop: 4 cores, 7.7 GiB of memory,
 a spinning disk, other programs open. Numbers are from single machines and small
 samples; treat them as indications. Raw logs are not in the repository.
 
-The numbers that need a paid model (tasks, teams, reviews) are from two phases before
-and were **not** measured again. "The workspace" and "Checks" are new; the rest is from
-the phase before.
+"Real models in the workspace", "Sixteen modules" and "Checks" are new. Older sections say
+so where their numbers were not measured again.
+
+## Real models in the workspace
+
+DeepSeek (`deepseek-flash`, reviews of risky patches by the larger model) did eight new
+tasks that cannot be done well without the workspace: terminals, packages, PostgreSQL and
+Redis, several programs at once. Each is judged by hidden tests outside the agent's reach;
+each was first solved by hand, so that the judge is known to work; the result counts only
+when the approved patch is on a local branch and equals what was judged.
+
+| Round | Right | Cost | Code |
+|---|---|---|---|
+| Trial | stopped by us | $0.02 | Two runs hung in a test that never ended. Corrected |
+| 1 | 7 of 8 | $0.24 | |
+| 2 | 14 of 16 | $0.57 | The terminal tool was changed while it ran |
+| 3 | 15 of 16 | $0.57 | |
+| The 31 older tasks, one run each | **31 of 31** | $0.74 | With every correction below |
+
+Together 36 of 40 workspace runs (90%), and 67 of 71 with the older tasks (94%). That is **under the target of
+95%**, and samples are small. The trial is not in these numbers.
+
+| Failed run | Cause |
+|---|---|
+| Trial, 2 runs | Runtime: a check that waits for nothing used up its whole time and its output was lost. Now stopped after 60 s, output kept |
+| `ws-rust`, round 1 | Runtime: a change with more than 256 files could not be compared. Corrected |
+| `ws-takeover`, round 2 | Model: its test files disturbed each other in one database; it did not see that in 80 calls. Our terminal tool made it worse: an echo passed for an answer |
+| `ws-wizard`, round 2 | Evaluation: ended by SIGINT, which a shell shows as 130; the judge wanted `exit(130)`. It now takes both |
+| `ws-python`, round 3 | Runtime: a message from the reviewer left the finished agent stuck. Corrected, with a check |
+
+None failed because the machine was overloaded; at least 1.6 GB stayed free in the measured rounds. The last
+correction is newer than round 3: it was run on the older tasks only.
+
+**Which tools they chose.** In the 40 runs, 807 of 1,682 tool calls were `terminal.exec`, in all runs but one.
+They read and edited files with the file tools, started the project's own
+programs in terminals, asked PostgreSQL and Redis directly, and installed packages with
+`package.install` in every Python run, after a person's approval. One call in 17
+failed, mostly failing tests and edits of a file that had changed. The commonest mistake:
+text typed without Enter, in 88 of 323 terminal calls of round 3. The tool now says so, and 66
+times the next call was only Enter. Sending Enter unless told otherwise would save those calls; not done, because it could not
+be measured any more.
+
+**People and agents.** In `ws-takeover` a person stops the run, changes a file and hands
+it back; in 4 of 5 runs the agent went on and kept the change. In `ws-interrupted` the worker and the
+application are killed while the agent works; all 5 runs ended right.
 
 ## The workspace
 
@@ -17,7 +59,7 @@ about how well a model works with it.
 |---|---|
 | A key in a terminal until it is shown, through the app (development server) | 16–17 ms median, 20–22 ms p95 |
 | A key in the editor until it is on the screen, 2,000-line file | production build: 22 ms median, 27 ms p95; development server: 16 and 54 ms |
-| Studio open until the code is shown | 8.9 s in the production build, first visit, on this spinning disk; not looked into |
+| Studio open until the code is shown | 8.5 s with `vite preview`, 17 s with nothing in the disk cache. 6 s of it is that tool compressing one 2.6 MB file anew for each request (5.7 s; 0.01 s uncompressed). A deployment compresses elsewhere; not measured there |
 | Installing, by ecosystem | npm 0.7–2.2 s, pnpm 2 s, Python 5.6 s, Cargo 1.1 s, Go 1.8 s; small projects |
 | Terminal with PostgreSQL, Redis, an API and a worker, until ready | 1.9 s |
 | The whole workflow with those services, through two crashes, to the local branch | passes in 50 s |
@@ -86,11 +128,29 @@ from that earlier version. Times vary that much from run to run. Work large enou
 
 Where a team's time goes, from the records of the 202 s run: 25 s until the work is given
 out, 105 s for the slowest part, 55 s for its review, 14 s to put it together. So about
-95 s do not get shorter with more people. If that holds for larger work, a team of four is
-twice as fast from about 380 s of work for one agent. That is arithmetic, not a result.
-A task of sixteen modules (`largest-solo`, `largest-team` in `scripts/eval-agents.ts`) is
-ready to test it. The solo run must have a review too (`COMPANYOS_REVIEW=always`), or the
-two are not checked in the same way.
+95 s do not get shorter with more people.
+
+The numbers above are from the phase before. This time the lead chose by itself a team for
+the eight modules: right, but 324 s and $0.33, against 215 s and $0.08 alone.
+
+### Sixteen modules
+
+The same models, tests and a review of the whole by someone else for both
+(`COMPANYOS_REVIEW=always`). The budget allowed three runs, not six.
+
+| Run | Result | Time | Written after | Reviews after that | Model calls, tokens | Cost |
+|---|---|---|---|---|---|---|
+| Alone 1 | **wrong** in one module | 998 s | 494 s | 486 s | 63, 4.2M | $0.45 |
+| Alone 2 | right | 1,337 s | 401 s | 499 s, a correction, 383 s | 90, 5.4M | $0.82 |
+| Team 1 | **not finished** in 1,500 s | | 441 s | every part approved at 531 s; then one of the whole | 172, 5.1M | $0.81, and about $0.35 held for calls that were cut off |
+
+**No speed-up by a team was shown.** The team's parts were written no sooner than one agent
+wrote everything: the lead gave one of five parts to a tester who may not edit files, and had to give it out again at 352 s. After the lead had put the parts
+together, its patch was reviewed as a whole: 421 s, a rejection for a real mistake that
+the review of the part had missed, a correction, and a second review that was not done at the end. What takes the time is the review of 110 kB of
+patch in one go, for one agent and for a team. That review is also what found two real
+mistakes, so it was not made weaker. Alone 1 took `from` in `subtract(from, what)` for one
+interval and not a list; the document could be clearer.
 
 ### The 16 failed runs
 
@@ -112,34 +172,61 @@ model, in a median of 23 s and 33 s. Eleven patches are too few for a rate.
 54 to 98 s for the first index, about 113 CPU seconds, 241 MB of memory at most, 502 MB
 on disk. Cold and warm differ on a spinning disk: in one of two runs the disk was still
 busy with the new index, and for some seconds single questions took far longer (context
-up to 5.9 s, symbols p95 169 ms). With nothing in the disk cache the first index can pass
+up to 5.9 s, symbols p95 169 ms).
+
+The 107 s seen later are the disk, and not a slower program. Measured again one after the other: 109 s with the
+repository out of the disk cache and 65 s with it there, for 126 and 114 CPU seconds.
+Cold, some 410 MB of small files have to be read, while over 1.5 GB is written for an index of
+461 MB. With a busier disk the first index can pass
 the 120 s limit of one call; finished batches are kept.
+
+### Files that real changes touched
+
+A second set nobody tuned against: 92 real commits of four projects, with the commit's
+own message as the question and 8,000 tokens of context.
+
+| Project | Commits | Changed files given or named | At least one of them |
+|---|---|---|---|
+| gin | 30 | 97.4% | 100% |
+| ripgrep | 30 | 87.2% | 86.7% |
+| requests | 30 | 62.5% | 60.0% |
+| koa | 2 | 100% | 100% |
+| All, 112 files | 92 | 83.9% | 82.6% |
+
+Without embeddings 80.4% and 79.3%. Python (`requests`) is clearly weaker. This is a
+different question from the table above; the two cannot be compared.
 
 ## Checks
 
+All on the code of commit `dc1664b`, unless a line says otherwise.
+
 | Check | Result |
 |---|---|
-| `cargo test`, with the real package registries | 406 passed, 6 left out on purpose (they exhaust the host) |
-| Those 6, in a disposable virtual machine | 9 rounds. Once a test failed because the space of a deleted file was counted as free too late; the test now waits for it, and the last 6 rounds passed. The login session was not touched |
-| `eval-hostile-sessions.ts`, in the same machine | 7 of 7 bombs contained |
-| `npm test`, control plane | 814 passed, 3 skipped |
+| `cargo test`, with the real package registries | 408 passed, 6 left out on purpose (they exhaust the host) |
+| Those 6, and `eval-hostile-sessions.ts` | Not repeated on this commit. Before: the last 6 of 9 rounds passed, and 7 of 7 bombs contained, in a disposable virtual machine |
+| `npm test`, control plane | 820 passed, 3 skipped. In 2 of 3 runs one test about a time limit failed: the busy disk made the worker answer after the client had stopped waiting, and the result was reported as unknown |
 | `npm test`, scripts | 183 passed, 12 failed. The same 12 fail on the first commit |
-| `verify-workbench.ts`, `verify-environment.ts` | 12 of 12 and 5 of 5, on the embedded database |
-| `verify-agent-lifecycle.ts` | 30 of 30, on the embedded database and on PostgreSQL 14 |
+| `verify-upgrade.ts` | An installation of `main` (`a1744e0`), updated in place with a run interrupted by the update: 5 of 5 embedded, 6 of 6 on PostgreSQL, where the schema equals that of a new installation |
+| `verify-workbench.ts`, `verify-environment.ts` | 13 of 13 and 5 of 5, on the embedded database |
+| `verify-agent-lifecycle.ts` | 31 of 31, on the embedded database and on PostgreSQL 14 |
 | `verify-trust-boundary.ts` | 21 of 21, on both |
 | `verify-postgres.ts` | 8 of 8: migrations, claims, leases, budgets, retention, a killed server |
-| `verify-backup.ts` | 4 of 4 on PostgreSQL and on the embedded database: backup, lost database, restore, work goes on |
+| `verify-backup.ts` | 4 of 4, on both: backup, lost database, restore, work goes on |
 | `verify-publishing.ts` | 9 of 9, against a stand-in for GitHub |
-| `verify-service.ts` | Two agents at once, each check with a PostgreSQL of its own |
-| Retrieval | The same numbers as in the table above, to the last place |
-| Production build in a browser | Run page, repositories and Studio work |
+| `verify-service.ts` | 3 of 3: two agents at once, each check with a PostgreSQL of its own |
+| Production build in a browser | Run page, repositories and Studio work, no errors |
 | Type check, clippy, build | Clean |
-| ESLint | 3 errors and 5 warnings, in files this work did not touch |
+
+**They did not pass at the first try.** With a desktop's programs open there was not enough memory for the
+development server and a first test run together. The worker then lets programs wait, up to
+ten minutes, and the checks gave up after one. Nothing was changed in the product for
+this: the checks were repeated with at least 2.5 GB free, and two of them with the development server
+limited to a 600 MB heap. Once a program was let in, it took 0.3 s.
 
 ## Known limitations
 
 - **Teams** cost 4 to 6 times as much as one agent at the sizes tested.
-- **Admission** counts programs, not the building of a code index (several at once take turns), nor what other programs on the machine will do next. What never ran before is guessed. One worker for one machine.
+- **Admission** counts programs, not the building of a code index (several at once take turns), nor what other programs on the machine will do next. What never ran before is taken to need half of its limit, so on a machine with little free memory a first test can wait for minutes and is refused after ten. The Health page says that something waits; the page of the run does not. One worker for one machine.
 - **Retrieval** compares every vector of the files it considers; its time grows with the repository.
 - **Sandbox:** the processor limit holds on average, and nothing limits the speed of the disk. The sum of written files is measured a hundred times a second, so a program can pass it for a moment. See [sandbox-security.md](sandbox-security.md).
 - **Credentials:** backups from before the key was moved out of the database still hold the old key. Replace credentials stored then.
@@ -152,10 +239,11 @@ the 120 s limit of one call; finished batches are kept.
 
 ## Not verified
 
+- A team on sixteen modules to its end, and any strategy three times.
+- The workspace tasks with the last correction (a message during a review).
 - Windows and macOS: nothing was run there.
 - GitHub itself. The stand-in answers as GitHub documents it.
-- Agents with real models after the changes of this phase: success rate, team speed, cost.
-- Agents with real models using terminals, packages and services.
+- Models of other providers in the workspace.
 - The 558 s team mission of the phase before was not reproduced to its end.
 - Edits on the 70,000-file repository with meaning switched on.
 - Embedding models larger than the local one.
