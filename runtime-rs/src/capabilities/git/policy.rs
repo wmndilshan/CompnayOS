@@ -95,6 +95,9 @@ pub enum GitCommand {
     HashCommit,
     /// `git update-ref`, always with the old value, which creates a branch or fails.
     UpdateRef,
+    /// `git cat-file` and `git diff-tree` between two commits. Read-only.
+    CatFile,
+    DiffTree,
 }
 
 impl GitCommand {
@@ -117,6 +120,8 @@ impl GitCommand {
             GitCommand::WriteTree => &["write-tree"],
             GitCommand::HashCommit => &["hash-object", "-t", "commit", "-w"],
             GitCommand::UpdateRef => &["update-ref"],
+            GitCommand::CatFile => &["cat-file"],
+            GitCommand::DiffTree => &["diff-tree", "-r", "-z", "--raw", "--no-renames"],
         }
     }
 

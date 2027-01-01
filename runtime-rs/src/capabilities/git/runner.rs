@@ -366,6 +366,7 @@ impl GitRunner {
             // the Slice 14 adversarial tests still run to prove the first.
             sandbox_profile: Some(SandboxProfile::ReadOnlyAnalysis.as_str().to_string()),
             stdin: None,
+            services: Vec::new(),
         };
 
         let approved = self.policy.approve(&spec, &root)?;

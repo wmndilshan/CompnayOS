@@ -4,9 +4,12 @@
 //! bound what a program can take:
 //!
 //! 1. `RLIMIT_FSIZE`: no single file grows past the limit. Kernel-enforced.
-//! 2. This guard: it looks at the free space every `TICK`, measures what the
-//!    program wrote when that moved, and asks for the sandbox to be killed.
-//!    What a program writes between two looks is not prevented.
+//! 2. This guard: it looks at the free space every `TICK`. When that moved it
+//!    stops the program, measures what it wrote, and lets it go on or asks for
+//!    it to be killed. A program can pass the limit by what it writes in one
+//!    `TICK` and `SMALLEST_STEP`; [`super::calls`] keeps it from taking space
+//!    without writing. While others free as much as it uses, only the look every
+//!    `MEASURE_EVERY` finds it.
 //! 3. `FLOOR_BYTES`: below this much free space nothing starts, and what runs
 //!    is killed, whoever used the space up. This also stops what neither the
 //!    walk nor the open files show, such as a deleted file that is only mapped.
@@ -15,7 +18,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-const TICK: Duration = Duration::from_millis(100);
+const TICK: Duration = Duration::from_millis(10);
+/// What the program may write between two measurements when little is left.
+const SMALLEST_STEP: u64 = 8 * 1024 * 1024;
 /// Measured at least this often, also when others free as much as we use.
 const MEASURE_EVERY: Duration = Duration::from_secs(5);
 pub const FLOOR_BYTES: u64 = 1024 * 1024 * 1024;
@@ -123,29 +128,44 @@ impl DiskGuard {
         })
     }
 
-    /// Returns when the program has written too much. Otherwise never.
-    pub async fn exceeded(&self) -> String {
+    /// Returns when the program has written too much. Otherwise never. `hold`
+    /// stops the program while it is measured, so that it cannot run ahead.
+    pub async fn exceeded(&self, hold: &(dyn Fn(bool) + Sync)) -> String {
+        /// Goes on also when this future is dropped in the middle.
+        struct Held<'a>(&'a (dyn Fn(bool) + Sync));
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                (self.0)(false);
+            }
+        }
         let look = || -> Vec<Free> { self.roots.iter().flat_map(|r| free(r)).collect() };
         let mut before = look();
         let mut measured = tokio::time::Instant::now();
         let mut pause = MEASURE_EVERY;
+        let mut used = 0;
         loop {
             tokio::time::sleep(TICK).await;
             let now = look();
             if now.iter().any(|f| below_floor(*f)) {
                 return "the disk is nearly full".to_string();
             }
+            // Half of what is left each time: few stops while there is room, and
+            // never far past the limit.
+            let step = (self.limit.saturating_sub(used) / 2).max(SMALLEST_STEP);
             let moved = before.iter().zip(&now).any(|(b, n)| {
-                b.bytes.saturating_sub(n.bytes) > self.limit / 4
-                    || b.files.unwrap_or(0).saturating_sub(n.files.unwrap_or(0))
-                        > self.limit / 4 / PER_FILE
+                b.bytes.saturating_sub(n.bytes) > step
+                    || b.files.unwrap_or(0).saturating_sub(n.files.unwrap_or(0)) > step / PER_FILE
             });
             if !moved && measured.elapsed() < pause {
                 continue;
             }
+            let held = moved.then(|| {
+                hold(true);
+                Held(hold)
+            });
             let (roots, since, members) = (self.roots.clone(), self.since, self.members.clone());
             let began = tokio::time::Instant::now();
-            let used = tokio::task::spawn_blocking(move || {
+            used = tokio::task::spawn_blocking(move || {
                 written(&roots, since) + members.map_or(0, |m| deleted_but_open(&roots, &m))
             })
             .await
@@ -155,8 +175,9 @@ impl DiskGuard {
             }
             // A large tree is looked through less often: at most a tenth of the time.
             pause = MEASURE_EVERY.max(began.elapsed() * 10);
-            before = now;
+            before = look();
             measured = tokio::time::Instant::now();
+            drop(held);
         }
     }
 }
@@ -174,7 +195,7 @@ mod tests {
         assert_eq!(written(&guard.roots, guard.since), 0);
         std::fs::create_dir(dir.path().join("deep")).unwrap();
         std::fs::write(dir.path().join("deep/new"), vec![1; 6 << 20]).unwrap();
-        let why = tokio::time::timeout(Duration::from_secs(8), guard.exceeded()).await;
+        let why = tokio::time::timeout(Duration::from_secs(8), guard.exceeded(&|_| ())).await;
         assert!(why.unwrap().contains("4 MiB"));
     }
 

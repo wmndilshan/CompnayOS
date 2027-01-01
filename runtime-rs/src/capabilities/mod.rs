@@ -51,6 +51,7 @@ pub mod hash_files;
 pub mod process_exec;
 pub mod registry;
 pub mod repository_scan;
+pub mod service;
 pub mod test_seams;
 pub mod types;
 

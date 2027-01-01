@@ -528,6 +528,7 @@ pub mod test_support {
             cancel: CancelToken::new(),
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
             output: Default::default(),
+            reservation: None,
         }
     }
 }

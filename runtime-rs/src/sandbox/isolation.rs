@@ -184,12 +184,8 @@ impl IsolationCapabilities {
 
     /// Derives the portable view from the Linux probe results.
     ///
-    /// Two entries are not a direct field copy and are worth naming:
+    /// One entry is not a direct field copy and is worth naming:
     ///
-    /// - `cpu_time` is [`Enforcement::Unavailable`] rather than `Unsupported`
-    ///   when the controller is simply not delegated, because the Linux backend
-    ///   DOES know how to write `cpu.max` — the host just will not let it. On a
-    ///   host where the `cpu` controller is delegated this reports `Enforced`.
     /// - `descendant_containment` follows the process ceiling, because it is
     ///   the cgroup that provides it: `cgroup.kill` is atomic and reaches a
     ///   descendant that called `setsid` to escape the process group. Without a
@@ -273,9 +269,7 @@ impl IsolationRequirements {
             },
             memory_ceiling: required_if(policy.memory_max_bytes.is_some()),
             process_ceiling: required_if(policy.max_processes.is_some()),
-            // No policy can request a CPU bound: the field does not exist,
-            // because nothing enforces it on this class of host.
-            cpu_time: Requirement::Disabled,
+            cpu_time: required_if(policy.cpu_millis.is_some()),
             descendant_containment: Requirement::Required,
         }
     }
@@ -493,6 +487,7 @@ mod tests {
             memory_max_bytes: memory,
             max_processes: processes,
             disk_max_bytes: None,
+            cpu_millis: None,
         }
     }
 

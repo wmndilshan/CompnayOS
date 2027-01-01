@@ -9,11 +9,8 @@
 //! merely records. A limit this type can express is a limit the kernel applies
 //! — or the sandbox refuses to start.
 //!
-//! This is why `cpuTimeMs` is absent. The `cpu` controller is NOT delegated to
-//! unprivileged users by systemd's default `Delegate=pids memory`, so on this
-//! class of host a CPU *quota* cannot be written without root. Rather than
-//! exposing a field that silently does nothing, the field does not exist. See
-//! `docs/sandbox-security.md` for the measurement behind that decision.
+//! Processor time is limited without the `cpu` controller, which systemd does
+//! not delegate to ordinary users: see [`crate::sandbox::cpu`].
 
 use std::path::PathBuf;
 
@@ -37,8 +34,7 @@ pub struct SandboxCapabilities {
     pub memory_limit: bool,
     /// Same, for `pids.max`.
     pub process_limit: bool,
-    /// The `cpu` controller is delegated AND `cpu.max` really accepted a write.
-    /// On a default systemd host this is false — `Delegate=pids memory`.
+    /// `cpu.stat` can be read and `cgroup.freeze` written for a group of ours.
     pub cpu_limit: bool,
     /// The Landlock ABI level actually reported by the kernel, or 0.
     pub landlock_abi: i32,
@@ -135,6 +131,8 @@ pub struct SandboxPolicy {
     /// What one execution may write to the disk, and the size of any single
     /// file. See [`crate::sandbox::disk`].
     pub disk_max_bytes: Option<u64>,
+    /// Thousandths of a core it may use at most, on average.
+    pub cpu_millis: Option<u32>,
 }
 
 impl SandboxPolicy {
@@ -148,6 +146,7 @@ impl SandboxPolicy {
             network_isolation: matches!(self.network, NetworkPolicy::Deny),
             memory_limit: self.memory_max_bytes.is_some(),
             process_limit: self.max_processes.is_some(),
+            cpu_limit: self.cpu_millis.is_some(),
         }
     }
 }
@@ -160,6 +159,7 @@ pub struct RequiredCapabilities {
     pub network_isolation: bool,
     pub memory_limit: bool,
     pub process_limit: bool,
+    pub cpu_limit: bool,
 }
 
 impl RequiredCapabilities {
@@ -178,6 +178,9 @@ impl RequiredCapabilities {
         }
         if self.process_limit && !have.process_limit {
             missing.push("process_limit");
+        }
+        if self.cpu_limit && !have.cpu_limit {
+            missing.push("cpu_limit");
         }
         missing
     }
@@ -223,6 +226,7 @@ mod tests {
             memory_max_bytes: mem,
             max_processes: procs,
             disk_max_bytes: None,
+            cpu_millis: None,
         }
     }
 

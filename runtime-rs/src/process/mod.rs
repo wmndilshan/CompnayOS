@@ -24,13 +24,11 @@
 //!
 //! Read together, the current position is: a program on the allowlist runs
 //! confined by Landlock to one writable root, in a network namespace with no
-//! routes, under cgroup v2 memory and pid ceilings. It cannot read host
+//! routes, under memory, pid, processor and disk limits. It cannot read host
 //! secrets, write the main checkout, reach another workspace, or open a socket.
 //!
-//! Still NOT enforced, and deliberately exposed by no field: CPU quota (the
-//! wall-clock timeout here is the only bound on runtime), disk quota, and
-//! syscall filtering. See `docs/sandbox-security.md` for the threat model with
-//! per-claim evidence, and §18.12 of `docs/rust-execution-runtime.md`.
+//! See `docs/sandbox-security.md` for what each limit rests on and where it is
+//! not exact.
 //!
 //! One invariant worth stating plainly: **nothing in this module may run a
 //! process unsandboxed on behalf of a capability.** `run` exists for this

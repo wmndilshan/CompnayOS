@@ -65,6 +65,7 @@ fn spec(args: &[&str]) -> ProcessSpec {
         stderr_limit_bytes: None,
         sandbox_profile: None,
         stdin: None,
+        services: Vec::new(),
     }
 }
 
@@ -1325,6 +1326,7 @@ async fn sixteen_concurrent_sandboxes_stay_mutually_isolated() {
                         stderr_limit_bytes: None,
                         sandbox_profile: None,
                         stdin: None,
+                        services: Vec::new(),
                     },
                     &root,
                 )
@@ -1726,6 +1728,7 @@ async fn run_real_program(
         stderr_limit_bytes: None,
         sandbox_profile: None,
         stdin: None,
+        services: Vec::new(),
     };
     let approved = policy.approve(&spec, &ws.root).expect("admissible");
     ProcessSupervisor::new()

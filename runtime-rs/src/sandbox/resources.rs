@@ -11,15 +11,7 @@
 //!   in the *forking* process, in the kernel, before a task is created. A fork
 //!   bomb inside the sandbox stops at the limit rather than being detected and
 //!   cleaned up afterwards.
-//! - **CPU quota is NOT implemented.** `cpu.max` requires the `cpu` controller
-//!   to be delegated into the user's subtree, and systemd's shipped
-//!   `user@.service` sets `Delegate=pids memory` — measured on this host, the
-//!   delegated `cgroup.subtree_control` is exactly `memory pids`, and writing
-//!   `+cpu` to it fails with EPERM because enabling a controller requires
-//!   write access to the PARENT's `subtree_control`, which is root-owned.
-//!   Rather than expose a `cpuTimeMs` field that a poller would have to fake,
-//!   the field does not exist. `docs/sandbox-security.md` records the exact
-//!   measurement and the one-line root change that would enable it.
+//! - Processor time is limited by [`super::cpu`], which needs no controller.
 //!
 //! ## Why a cgroup per sandbox
 //!
@@ -267,8 +259,7 @@ fn probe_support_once() -> Option<(PathBuf, CgroupSupport)> {
             && fs::write(leaf.join("memory.max"), b"max").is_ok(),
         pids: controllers.iter().any(|c| c == "pids")
             && fs::write(leaf.join("pids.max"), b"max").is_ok(),
-        cpu: controllers.iter().any(|c| c == "cpu")
-            && fs::write(leaf.join("cpu.max"), b"max 100000").is_ok(),
+        cpu: super::cpu::can_limit(&leaf),
     };
 
     let _ = fs::remove_dir(&leaf);
@@ -588,13 +579,21 @@ impl SandboxCgroup {
         Ok(())
     }
 
+    /// The most memory it has held, and the processor time it has used so far.
+    pub fn used(&self) -> (u64, f64) {
+        let peak = fs::read_to_string(self.path.join("memory.peak"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok());
+        let seconds = super::cpu::used_seconds(&self.path);
+        (peak.unwrap_or(0), seconds.unwrap_or(0.0))
+    }
+
     /// The absolute path of `cgroup.procs`, resolved in the PARENT so the
     /// `pre_exec` hook only has to open and write a fixed byte string.
     pub fn procs_file(&self) -> PathBuf {
         self.path.join("cgroup.procs")
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn path(&self) -> &Path {
         &self.path
     }

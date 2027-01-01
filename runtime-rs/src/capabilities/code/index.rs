@@ -148,6 +148,7 @@ pub struct CodeIndex {
     path: PathBuf,
     pub embedder: Option<Embedder>,
     writer: Mutex<Connection>,
+    parsing: Mutex<()>,
     readers: Mutex<Vec<Connection>>,
     roots: Mutex<HashMap<String, Root>>,
     watches: Budget,
@@ -179,6 +180,7 @@ impl CodeIndex {
             watches,
             path: path.to_path_buf(),
             writer: Mutex::new(writer),
+            parsing: Mutex::new(()),
             readers: Mutex::new(Vec::new()),
             roots: Mutex::new(HashMap::new()),
         };
@@ -627,7 +629,12 @@ impl CodeIndex {
             let prepare = &prepare;
             scope.spawn(move || {
                 for batch in changed.chunks(BATCH) {
-                    if send.send((batch, parallel(batch, prepare))).is_err() {
+                    // Several first indexes at once take turns with the cores and
+                    // the memory. A small change does not wait for them.
+                    let turn = (changed.len() > BATCH).then(|| lock(&self.parsing));
+                    let results = parallel(batch, prepare);
+                    drop(turn);
+                    if send.send((batch, results)).is_err() {
                         return;
                     }
                 }

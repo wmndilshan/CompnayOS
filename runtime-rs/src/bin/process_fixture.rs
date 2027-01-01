@@ -454,6 +454,23 @@ fn main() {
             println!("{:?}", file.set_len(arg_u64(&args, 3, 1) << 20));
         }
 
+        // Asks for space without writing to it, then writes a little.
+        "take-space" => {
+            use std::os::fd::AsRawFd;
+            let path = std::env::temp_dir().join("taken");
+            let mut file = std::fs::File::create(path).expect("create");
+            let taken = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, 64 << 20) };
+            let why = std::io::Error::last_os_error().raw_os_error();
+            let ring = unsafe { libc::syscall(libc::SYS_io_uring_setup, 1, 0) };
+            let no_ring = std::io::Error::last_os_error().raw_os_error();
+            let written = file.write_all(b"text").is_ok();
+            println!(
+                "{} {} {written}",
+                taken == -1 && why == Some(libc::EOPNOTSUPP),
+                ring == -1 && no_ring == Some(libc::ENOSYS)
+            );
+        }
+
         // Writes 32 MiB files for ever. `unlink` deletes each while it is open.
         "fill-disk" => {
             let block = vec![7u8; 1 << 20];

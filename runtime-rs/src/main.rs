@@ -37,6 +37,7 @@
 //! explicit allowlist — nothing is inherited implicitly, and a subprocess is
 //! built up from `env_clear()` rather than from this process's environment.
 
+mod admission;
 mod auth;
 mod capabilities;
 mod checkpoint;
@@ -156,6 +157,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // EXECUTION_RUNTIME_PROCESS_EXEC=off omits the capability entirely; a
     // worker built that way refuses `process.exec` as UNSUPPORTED_CAPABILITY
     // and Health reports the absence truthfully (§52/§98).
+    let admission = {
+        let sandboxes = sandbox::detect().cgroup_parent.clone();
+        let keep = Arc::clone(&store);
+        admission::Admission::new(
+            Box::new(move || {
+                admission::read_host(sandboxes.as_deref(), sandbox::cpu::total_cores())
+            }),
+            store.known_usage(),
+            Box::new(move |kind, usage| keep.keep_usage(kind, usage)),
+        )
+    };
+
     let process_exec_enabled = std::env::var("EXECUTION_RUNTIME_PROCESS_EXEC")
         .map(|v| !v.trim().eq_ignore_ascii_case("off"))
         .unwrap_or(true);
@@ -199,6 +212,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let roots = workspaces.ids().into_iter();
         let roots = roots.filter_map(|id| workspaces.root(&id).map(PathBuf::from));
         start_compilers(process_policy.as_deref(), &store_path, roots.collect())
+            .map(|c| c.with_admission(Arc::clone(&admission)))
     };
     let registry = capabilities::registry::build(process_policy)?;
     // The index is a cache, so failing to open it costs code.query and nothing
@@ -329,13 +343,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    let engine = Arc::new(Engine::new_with_registry(
-        workspaces,
-        capacity,
-        store,
-        instance_id,
-        registry,
-    ));
+    let engine = Arc::new(
+        Engine::new_with_registry(workspaces, capacity, store, instance_id, registry)
+            .with_admission(admission),
+    );
     let service = ExecutionRuntimeService::new(Arc::clone(&engine));
 
     tonic::transport::Server::builder()

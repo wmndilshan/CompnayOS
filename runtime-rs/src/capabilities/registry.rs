@@ -190,10 +190,16 @@ pub fn build(
         .map_err(|(_, e)| e)?;
     let registry = match process_policy {
         Some(policy) => {
+            let postgres = super::service::Postgres::configured().map_err(|reason| {
+                RegistryError::InvalidDescriptor {
+                    id: "process.exec".into(),
+                    reason,
+                }
+            })?;
             let registry = registry
-                .register(Arc::new(super::process_exec::ProcessExec::new(
-                    policy.clone(),
-                )))
+                .register(Arc::new(
+                    super::process_exec::ProcessExec::new(policy.clone()).with_postgres(postgres),
+                ))
                 .map_err(|(_, e)| e)?;
 
             // ONE runner shared by all of them, so there is exactly
@@ -226,6 +232,8 @@ pub fn build(
                 )))
                 .map_err(|(_, e)| e)?;
             registry
+                .register(Arc::new(super::git::deliver::BranchRead::new(git.clone())))
+                .map_err(|(_, e)| e)?
                 .register(Arc::new(super::git::patch::GitPatchValidate::new(git)))
                 .map_err(|(_, e)| e)?
         }

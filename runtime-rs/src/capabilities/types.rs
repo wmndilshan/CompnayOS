@@ -103,6 +103,8 @@ pub struct CapabilityContext {
     pub deadline: std::time::Instant,
     /// What a process writes goes here too, for live watchers.
     pub output: Arc<crate::process::output::Feed>,
+    /// The room this work was given, when it had to ask for it.
+    pub reservation: Option<Arc<crate::admission::Reservation>>,
 }
 
 /// Why an execution must stop. Two genuinely different terminal outcomes, kept
@@ -357,6 +359,17 @@ pub type CapabilityResult = Result<serde_json::Value, CapabilityError>;
 pub trait Capability: Send + Sync {
     fn descriptor(&self) -> CapabilityDescriptor;
 
+    /// What this request is expected to need. `None` for work that is small
+    /// enough to start at any time.
+    fn demand(
+        &self,
+        _input: &serde_json::Value,
+        _workspace: &str,
+        _workspaces: &WorkspaceRegistry,
+    ) -> Option<crate::admission::Demand> {
+        None
+    }
+
     async fn execute(&self, ctx: &CapabilityContext, input: serde_json::Value) -> CapabilityResult;
 }
 
@@ -382,6 +395,7 @@ pub mod test_support {
                 cancel: CancelToken::new(),
                 deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
                 output: Default::default(),
+                reservation: None,
             },
             (),
         )
@@ -443,6 +457,7 @@ mod tests {
             cancel: CancelToken::new(),
             deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
             output: Default::default(),
+            reservation: None,
         };
         assert_eq!(ctx.stop_reason(), None, "a live execution keeps going");
         ctx.cancel.cancel();
@@ -459,6 +474,7 @@ mod tests {
             cancel: CancelToken::new(),
             deadline: std::time::Instant::now() - std::time::Duration::from_secs(1),
             output: Default::default(),
+            reservation: None,
         };
         assert_eq!(
             expired.stop_reason(),
@@ -480,6 +496,7 @@ mod tests {
             cancel: CancelToken::new(),
             deadline: std::time::Instant::now() - std::time::Duration::from_secs(1),
             output: Default::default(),
+            reservation: None,
         };
         both.cancel.cancel();
         assert_eq!(both.stop_reason(), Some(StopReason::Cancelled));

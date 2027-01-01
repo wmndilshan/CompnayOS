@@ -17,18 +17,18 @@
 //! | Network | network namespace, no interfaces | kernel, no route for any protocol |
 //! | Memory | cgroup v2 `memory.max` + `oom.group` | kernel OOM killer |
 //! | Processes | cgroup v2 `pids.max` | kernel, `fork` returns EAGAIN |
+//! | Processor time | cgroup v2 `cpu.stat` and `cgroup.freeze` | this worker, every 5 ms |
+//! | Written files | `RLIMIT_FSIZE`; their sum by looking, see [`disk`] | kernel; this worker |
 //!
 //! ## What is NOT here, and why
 //!
-//! - **CPU quota.** `cpu.max` needs the `cpu` controller delegated, and
-//!   systemd ships `Delegate=pids memory`. Enabling it requires root. Rather
-//!   than expose a `cpuTimeMs` field that nothing enforces, the field does not
-//!   exist. The existing wall-clock timeout remains the real bound on runtime.
-//! - **Seccomp syscall filtering.** Verified as out of scope for this slice:
-//!   a policy tight enough to matter breaks real `node`/`cargo` workloads, and
-//!   a policy loose enough not to breaks nothing an attacker cares about. The
-//!   mechanisms above deny the RESOURCES a syscall would reach for, which is
-//!   the property that actually matters here.
+//! - **The kernel's own CPU quota.** `cpu.max` needs the `cpu` controller
+//!   delegated, which takes root. [`cpu`] holds each execution, and all of them
+//!   together, by freezing their cgroups for part of the time instead. Over some
+//!   tens of milliseconds that is as exact; within one look it is not.
+//! - **Seccomp as an allowlist.** A policy tight enough to matter breaks real
+//!   `node`/`cargo` workloads. [`calls`] refuses only what would get around
+//!   another limit here.
 //! - **A network ALLOW profile.** No caller needs one, so [`NetworkPolicy`]
 //!   cannot express it.
 //!
@@ -38,6 +38,9 @@
 pub mod detect;
 pub mod disk;
 pub mod filesystem;
+
+pub mod calls;
+pub mod cpu;
 
 /// The adversarial matrix: real hostile processes, real kernel denials.
 #[cfg(test)]
