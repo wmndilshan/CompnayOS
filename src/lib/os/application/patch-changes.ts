@@ -74,6 +74,41 @@ export function parsePatch(patch: string): FilePatch[] {
   return files;
 }
 
+const linesOf = (text: string) => text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+
+/** What `path` held before `patch`, worked out backwards from what it holds now.
+ *  Null when the patch made the file. */
+export function textBefore(patch: string, path: string, now: string): string | null {
+  // Lines of a hunk begin with a mark, so this finds headers only.
+  const sections = patch.split(/^(?=diff --git )/m).filter((s) => s.startsWith("diff --git "));
+  let file: FilePatch | undefined;
+  let unreadable: unknown;
+  for (const section of sections) {
+    try {
+      file ??= parsePatch(section).find((f) => f.path === path);
+    } catch (error) {
+      if (section.split("\n", 1)[0].includes(path)) unreadable = error;
+    }
+  }
+  if (!file && unreadable) throw unreadable;
+  if (!file) return now;
+  if (file.change === "create") return null;
+  if (file.change === "delete") return file.hunks.map((h) => h.old).join("");
+  const lines = linesOf(now);
+  const before: string[] = [];
+  let at = 0;
+  let shift = 0;
+  for (const hunk of file.hunks) {
+    const [removed, added] = [linesOf(hunk.old).length, linesOf(hunk.new).length];
+    const start = (removed ? hunk.line - 1 : hunk.line) + shift;
+    if (lines.slice(start, start + added).join("") !== hunk.new) throw new PatchError(`${path} changed while it was compared`);
+    before.push(...lines.slice(at, start), hunk.old);
+    at = start + added;
+    shift += added - removed;
+  }
+  return [...before, ...lines.slice(at)].join("");
+}
+
 export type EditChange = { path: string; create: string } | { path: string; expectHash: string; replacements: { old: string; new: string; line?: number }[] } | { path: string; expectHash: string; delete: true };
 
 /** What is in the target now. Null when the file does not exist. */

@@ -24,6 +24,7 @@ export const ORG_TOOL_INPUTS = {
       dependsOn: z.array(id).max(20).default([]),
       reviewOf: id.optional(),
       replaces: id.optional(),
+      budgetUsd: z.number().positive().max(1_000).optional().describe("The most this part may cost in US dollars, with everything the agent hands on. Without it the part draws on what you have."),
     })
     .strict(),
   "task.list": z.object({}).strict(),
@@ -50,6 +51,8 @@ export interface MissionTask {
   /** A task, or the coordinating run itself when its own patch is under review. */
   reviewOf: string | null;
   replaces: string | null;
+  /** What it may cost with everything below it. Null: no limit of its own. */
+  budgetMicroUsd: number | null;
   state: "PENDING" | "RUNNING" | "DONE" | "FAILED" | "REPLACED" | "CANCELLED";
   runId: string | null;
   /** The patch it made, or for a review the one it is about. */
@@ -76,6 +79,8 @@ export interface OrgToolDeps {
   chain(runId: string): Promise<string[]>;
   /** Tasks of the whole mission, on all levels. */
   missionTasks(missionRunId: string): Promise<number>;
+  /** What the run can still promise to parts, in micro-dollars. */
+  budgetLeft(runId: string): Promise<number>;
   taskOfRun(runId: string): Promise<MissionTask | null>;
   /** Adds the task unless one with this id exists. Marks the replaced one. */
   addTask(task: MissionTask): Promise<void>;
@@ -153,6 +158,11 @@ export function createOrgToolRegistry(deps: OrgToolDeps): ToolRegistryPort {
       if (reviewed?.agentId === agent.id) throw new Refusal(`${agent.name} did that work and cannot review it.`);
       if (reviewed?.reviewOf) throw new Refusal("That task is a review. Review the work, not the review.");
       if (input.replaces && byId.get(input.replaces)!.state !== "FAILED") throw new Refusal("Only a failed task can be replaced.");
+      const budget = input.budgetUsd === undefined ? null : Math.floor(input.budgetUsd * 1e6);
+      if (budget !== null) {
+        const left = await deps.budgetLeft(context.runId);
+        if (budget > left) throw new Refusal(`You have $${(Math.max(0, left) / 1e6).toFixed(4)} left that is not promised to other parts. Nobody can give out more than they have.`);
+      }
       await deps.addTask({
         id: taskId,
         coordinatorRunId: context.runId,
@@ -163,6 +173,7 @@ export function createOrgToolRegistry(deps: OrgToolDeps): ToolRegistryPort {
         dependsOn: [...new Set([...input.dependsOn, ...(reviewed ? [reviewed.id] : [])])],
         reviewOf: reviewed?.id ?? null,
         replaces: input.replaces ?? null,
+        budgetMicroUsd: budget,
         state: "PENDING",
         runId: null,
         patchId: null,
@@ -178,7 +189,7 @@ export function createOrgToolRegistry(deps: OrgToolDeps): ToolRegistryPort {
           const patch = t.patchId ? await deps.patch(t.patchId) : null;
           const reviews = patch && !t.reviewOf ? await deps.reviews(patch.id) : [];
           return [
-            `${t.id} [${t.state}] ${t.title} (agent ${t.agentId}${t.reviewOf ? `, review of ${t.reviewOf}` : ""}${t.dependsOn.length ? `, after ${t.dependsOn.join(", ")}` : ""})`,
+            `${t.id} [${t.state}] ${t.title} (agent ${t.agentId}${t.reviewOf ? `, review of ${t.reviewOf}` : ""}${t.dependsOn.length ? `, after ${t.dependsOn.join(", ")}` : ""}${t.budgetMicroUsd === null ? "" : `, at most $${(t.budgetMicroUsd / 1e6).toFixed(4)}`})`,
             ...(t.summary ? [`  Report: ${t.summary.slice(0, 1_500)}`] : []),
             ...(patch && !t.reviewOf ? [`  Patch of ${patch.files.length} files: ${patch.files.slice(0, 20).map((f) => f.path).join(", ")}. Review: ${reviewVerdict(patch, reviews)}`] : []),
             ...reviews.map((r) => `  ${r.verdict} by ${r.reviewer}: ${r.findings.slice(0, 1_500)}`),

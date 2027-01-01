@@ -2,7 +2,7 @@ import { newId } from "../domain/ids.ts";
 import type { AgentRun, OrganizationalActor } from "../domain/runtime-types.ts";
 import { getSql } from "@/lib/db";
 import { claimNextRun, claimRun, releaseRun, renewRun, settledApprovals, sqlAgentSessionStore } from "../infrastructure/agent-session-store.ts";
-import { addTask, authors, loadTaskOfRun, loadTasks, mapTask, missionDeps, pickReviewer } from "../infrastructure/mission-store.ts";
+import { addTask, authors, loadTaskOfRun, loadTasks, mapTask, missionDeps, pickReviewer, restOfBudget } from "../infrastructure/mission-store.ts";
 import { audit, listOrgActorsForCompany, loadAgentRun, loadAuthorityPolicies, loadPendingControlRequests, loadToolExecution } from "../infrastructure/store.ts";
 import { listRepositoryToolCommands } from "../infrastructure/developer-tool-store.ts";
 import { loadPatch, loadPatchBody, runsToCleanUp } from "../infrastructure/workspace-manager.ts";
@@ -25,10 +25,12 @@ import {
   toolExecutionRuntime,
   toolRegistry,
   executionRuntime,
+  workbench,
   workspaceManager,
 } from "./composition-root.ts";
 import { coveredBy, mayDelegate, reviewVerdict, type MissionTask } from "./org-tools.ts";
 import { patchRisk } from "./patch-risk.ts";
+import { evaluateToolRequest } from "./permission-gateway.ts";
 import { scrubSecrets } from "./scrub-secrets.ts";
 
 /** Keeps autonomous runs moving: it claims those that can go on, drives each
@@ -99,6 +101,7 @@ async function requestReview(of: { id: string; patchId: string; title: string; r
     dependsOn: byId.has(of.id) ? [of.id] : [],
     reviewOf: of.id,
     replaces: asked.find((t) => t.state === "FAILED" || t.id === of.brokeOff)?.id ?? null,
+    budgetMicroUsd: null,
     state: "PENDING",
     runId: null,
     patchId: of.patchId,
@@ -131,6 +134,7 @@ async function rework(review: MissionTask, findings: string): Promise<MissionTas
     id: `${rejected.id}_fix`,
     objective: `${rejected.objective}\n\nYou did this once, and your worktree holds that state. An independent review rejected it:\n${findings}\nCorrect what the findings are right about, and only that. Where one is wrong, leave the code and say why in your summary.`,
     replaces: rejected.id,
+    budgetMicroUsd: await restOfBudget(rejected),
     state: "PENDING",
     runId: null,
     patchId: null,
@@ -224,15 +228,32 @@ const loop = new AgentLoop({
   },
   team,
   experience,
-  knownFacts: async (session) => (session.repositoryId ? knownFacts(session.repositoryId, (path) => workspaceManager.fileHash(session.runId, path)) : null),
+  knownFacts: async (session) => (session.repositoryId ? knownFacts(session.repositoryId, session.missionRunId, (path) => workspaceManager.fileHash(session.runId, path)) : null),
   ownReview,
   checks: async (repositoryId) => (await checksOf(repositoryId)).map((c) => ({ toolId: c.toolId, selectors: Object.keys(c.selectors ?? {}) })),
   workerReady: async () => (await executionRuntime.health?.().catch(() => null))?.ready ?? !executionRuntime.health,
   async prepareWorkspace(run, session) {
     await workspaceManager.ensure({ runId: run.id, companyId: session.companyId, repositoryId: session.repositoryId!, baseCommit: session.baseCommit!, actorId: run.agentId, purpose: session.objective, patches: await startingPatches(run.id) });
+    if (run.state === "PLANNING") await workbench.prepareMissing(run.id);
   },
   changedFiles: (runId) => workspaceManager.changedFiles(runId),
   capture: (runId) => workspaceManager.capture(runId),
+  async notPermitted(session) {
+    const rules = await workbench.rules(session.repositoryId!);
+    return [...(rules.agentTerminals ? [] : ["terminal.exec"]), ...(rules.installs ? [] : ["package.install"])];
+  },
+  closeTerminals: (runId) => workbench.closeTerminals(runId, "agent"),
+  lastChangeByPeople: (runId) => workbench.lastChangeByPeople(runId),
+  // A shell writes without asking about each file, so what came of it is checked here.
+  async overstepped(runId, agent, files) {
+    const deleted = await workbench.unapprovedDeletions(runId, files.filter((f) => f.changeType === "DELETED").map((f) => f.path));
+    if (deleted.length) return `These files were deleted without file_delete, which asks a person: ${deleted.slice(0, 20).join(", ")}. Put them back (git show HEAD:path > path in a terminal, or file_create with their content), then use file_delete if they must go.`;
+    for (const { path } of files) {
+      const decision = evaluateToolRequest({ identity: { id: agent.id, role: agent.role, tools: [...agent.tools, "file.edit"] } as never, toolId: "file.edit", path });
+      if (decision.outcome === "deny") return `${path}: ${decision.reason} Undo that change.`;
+    }
+    return null;
+  },
   org: missionDeps,
 });
 
@@ -288,6 +309,7 @@ async function startTask(task: MissionTask): Promise<boolean> {
     work && `The work under review, by another agent:\n${work.title}\n${work.objective}\nIt was to be done when: ${work.acceptance || "its objective is met"}${reviewed ? `\nIts author reports (a claim, not evidence): ${reviewed.summary ?? "nothing"}` : ""}`,
     briefing?.text,
     before.length && `Your worktree already holds the work of these finished tasks:\n${before.map((t) => `- ${t.title}: ${t.summary ?? ""}`).join("\n")}`,
+    task.budgetMicroUsd !== null && `This part may cost at most $${(task.budgetMicroUsd / 1e6).toFixed(4)}, with everything you hand on. At that amount it ends unfinished.`,
     unfinished && `Another agent began this and did not finish${unfinished.patchId ? ". What they had changed is already in your worktree; check it before you build on it" : ""}. Why it ended: ${unfinished.summary ?? "unknown"}`,
   ].filter(Boolean).join("\n\n");
   const run = await startWork({
@@ -303,6 +325,8 @@ async function startTask(task: MissionTask): Promise<boolean> {
   });
   // A review is bound to the patch that exists now, by id and so by content.
   await sql`update mission_tasks set run_id = ${run.id}, patch_id = ${task.reviewOf ? patchId : null}, updated_at = now() where id = ${task.id}`;
+  // Stopped while this was made: whoever stopped the team did not see this run.
+  if ((await loadAgentRun(task.coordinatorRunId))?.state === "PAUSED") await checkpointProcessor.requestControl(run.id, "PAUSE", "system", "The team is paused.");
   await audit(lead.agentId, "task.started", "agent_run", run.id, `Task ${task.id} "${task.title}" started.`);
   return true;
 }
@@ -402,7 +426,7 @@ async function reassignTasks(drive: (runId: string, work: () => Promise<void>) =
     const choice = await agentResourceManager.selectRecoveryAgent({ taskId: task.id, requiredRole: null, previousAgentId: task.agentId, failureCategory: "NO_PROGRESS", priorAttempts: 1 });
     const allowed = !choice.sameAgent && (await authorityGate.authorizeAssignment({ assignerId: lead.agentId, agentId: choice.agentId })).decision === "ALLOW";
     if (allowed) {
-      await addTask({ ...task, id: `${task.id}r`, agentId: choice.agentId, replaces: task.id, state: "PENDING", runId: null, patchId: null, summary: null });
+      await addTask({ ...task, id: `${task.id}r`, agentId: choice.agentId, replaces: task.id, budgetMicroUsd: await restOfBudget(task), state: "PENDING", runId: null, patchId: null, summary: null });
       await audit("system", "task.reassigned", "agent_run", task.coordinatorRunId, `Task ${task.id} went from ${task.agentId} to ${choice.agentId}. ${choice.reason}`);
     }
     await mailbox.send({
@@ -427,10 +451,10 @@ async function endOrphans(): Promise<void> {
   }
 }
 
-/** Runs of a mission, the coordinator's first. */
+/** A run and all that work for it, the coordinator's first. */
 export async function missionRuns(missionRunId: string): Promise<AgentRun[]> {
   const sql = await getSql();
-  const rows = await sql`select run_id from agent_sessions where mission_run_id = ${missionRunId} order by created_at`;
+  const rows = await sql`select run_id from agent_sessions where mission_run_id = ${missionRunId} or run_id in (select b.run_id from runs_below(${missionRunId}) b) order by created_at`;
   return (await Promise.all(rows.map((r) => loadAgentRun(String(r.run_id))))).filter((r): r is AgentRun => r !== null);
 }
 
@@ -507,6 +531,7 @@ export class AgentDriver {
     if (Date.now() - this.cleanedAt > 10_000) {
       this.cleanedAt = Date.now();
       await step("cleanup", async () => {
+        await workbench.tend();
         for (const runId of await runsToCleanUp()) await this.withLease(runId, () => workspaceManager.close(runId));
       });
     }

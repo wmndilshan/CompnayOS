@@ -102,6 +102,8 @@ export interface AgentSessionStore {
    *  the calls of colleagues could use up what is left. */
   holdBudget(runId: string, costMicroUsd: number, tokens: number): Promise<boolean>;
   releaseBudget(runId: string): Promise<void>;
+  /** The budgeted parts of the mission that the run belongs to, its own first. */
+  partBudgets(runId: string): Promise<{ title: string; budget: number; used: number }[]>;
   usage(runId: string): Promise<Usage>;
   missionUsage(missionRunId: string): Promise<Usage>;
   /** Messages handed over at a checkpoint and not yet part of the conversation. */

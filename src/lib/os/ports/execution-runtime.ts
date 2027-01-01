@@ -89,6 +89,8 @@ export const EXECUTION_KINDS = [
   "code.query",
   // Changes files of one agent worktree, all or none.
   "code.edit",
+  // Fetches the packages a lock file names, for later sandboxes to read.
+  "environment.prepare",
   "test.delay",
 ] as const;
 export type ExecutionKind = (typeof EXECUTION_KINDS)[number];
@@ -277,6 +279,16 @@ export interface ExecutionRuntimePort {
   execute(request: ExecutionRequest): Promise<ExecutionResult>;
   cancel?(executionId: string): Promise<void>;
   health?(): Promise<ExecutionRuntimeHealth>;
+  /** Types into a terminal, or changes its size. False when it is not there. */
+  input?(executionId: string, input: TerminalInput): Promise<boolean>;
+  /** Passes on the output that is kept and all that follows, until the execution
+   *  ends. For a caller that did not start it, such as after a restart. */
+  watch?(executionId: string, onOutput: NonNullable<ExecutionRequest["onOutput"]>, timeoutMs: number): Promise<void>;
+}
+
+export interface TerminalInput {
+  data?: Uint8Array;
+  size?: { cols: number; rows: number };
 }
 
 /* --- Failure mapping (§33) -------------------------------------------- */
@@ -467,6 +479,10 @@ export interface RepositoryScanOutput {
  *
  *  The Rust side parses this with `deny_unknown_fields`, so passing any of the
  *  above is a hard refusal rather than a silently ignored field. */
+/** A server the worker knows, or a program of the worktree that is started first
+ *  and has to listen on `port`, when one is given, before the next begins. */
+export type ExecutionService = "postgres" | "redis" | { name: string; program: string; args?: string[]; port?: number; environment?: Record<string, string> };
+
 export interface ProcessExecPayload {
   /** A registered executable ALIAS resolved at worker startup — never a path.
    *  An absolute path is refused rather than resolved (§11/§47). */
@@ -483,7 +499,10 @@ export interface ProcessExecPayload {
    *  environment is never inherited, in whole or in part. */
   environment?: Record<string, string>;
   /** What the worker runs beside the program, in the program's own sandbox. */
-  services?: string[];
+  services?: ExecutionService[];
+  /** Runs the program on a terminal of this size. Only the `shell` may, with the
+   *  TERMINAL profile; input comes through `ExecutionRuntimePort.input`. */
+  terminal?: { cols: number; rows: number; idleMs?: number };
   /** The process's own budget. The EFFECTIVE timeout is the MINIMUM of this
    *  and the execution deadline (§24) — this never extends a deadline. */
   timeoutMs?: number;

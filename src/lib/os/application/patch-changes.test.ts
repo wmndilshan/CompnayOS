@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { changesFromPatch, type EditChange } from "./patch-changes.ts";
+import { changesFromPatch, type EditChange, textBefore } from "./patch-changes.ts";
 
 /** Real patches from real git, applied to a tree held in a Map. */
 function patchOf(before: Record<string, string>, after: Record<string, string | null>): string {
@@ -70,4 +70,15 @@ test("a real conflict changes nothing, not even the other files", async () => {
   const tree = new Map([["a.txt", numbered(9).replace("line 5\n", "theirs\n")], ["b.txt", "b\n"]]);
   assert.equal((await apply(patch, tree)).length, 1);
   assert.equal(tree.get("b.txt"), "b\n");
+});
+
+test("what a file held before is worked out from the patch", () => {
+  const before = { "a.txt": numbered(40), "gone.txt": "x\ny", "end.txt": "one\ntwo" };
+  const after = { "a.txt": numbered(40).replace("line 3\n", "").replace("line 20\n", "TWENTY\nand more\n").replace("line 40\n", ""), "end.txt": "one\ntwo\nthree\n", "new.txt": "n\n", "gone.txt": null };
+  const patch = patchOf(before, after);
+  for (const path of ["a.txt", "end.txt"] as const) assert.equal(textBefore(patch, path, after[path]), before[path]);
+  assert.equal(textBefore(patch, "gone.txt", ""), "x\ny");
+  assert.equal(textBefore(patch, "new.txt", "n\n"), null);
+  assert.equal(textBefore(patch, "same.txt", "same\n"), "same\n");
+  assert.throws(() => textBefore(patch, "a.txt", "something else\n"), /changed while/);
 });

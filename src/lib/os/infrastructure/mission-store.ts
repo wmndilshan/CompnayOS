@@ -18,6 +18,7 @@ export function mapTask(r: Row): MissionTask {
     dependsOn: JSON.parse(String(r.depends_on)),
     reviewOf: text(r.review_of),
     replaces: text(r.replaces),
+    budgetMicroUsd: r.budget_micro_usd == null ? null : Number(r.budget_micro_usd),
     state: String(r.state) as MissionTask["state"],
     runId: text(r.run_id),
     patchId: text(r.patch_id),
@@ -44,12 +45,50 @@ export async function loadTaskOfRun(runId: string): Promise<MissionTask | null> 
  *  new one from then on. */
 export async function addTask(t: MissionTask): Promise<void> {
   const sql = await getSql();
-  await sql`insert into mission_tasks (id, coordinator_run_id, title, objective, acceptance, agent_id, depends_on, review_of, replaces, patch_id)
-    values (${t.id}, ${t.coordinatorRunId}, ${t.title}, ${t.objective}, ${t.acceptance}, ${t.agentId}, ${JSON.stringify(t.dependsOn)}, ${t.reviewOf}, ${t.replaces}, ${t.patchId}) on conflict do nothing`;
+  await sql`insert into mission_tasks (id, coordinator_run_id, title, objective, acceptance, agent_id, depends_on, review_of, replaces, patch_id, budget_micro_usd)
+    values (${t.id}, ${t.coordinatorRunId}, ${t.title}, ${t.objective}, ${t.acceptance}, ${t.agentId}, ${JSON.stringify(t.dependsOn)}, ${t.reviewOf}, ${t.replaces}, ${t.patchId}, ${t.budgetMicroUsd}) on conflict do nothing`;
   if (!t.replaces) return;
   await sql`update mission_tasks set depends_on = replace(depends_on, ${JSON.stringify(t.replaces)}, ${JSON.stringify(t.id)}), review_of = case when review_of = ${t.replaces} then ${t.id} else review_of end
     where coordinator_run_id = ${t.coordinatorRunId} and state = 'PENDING' and id <> ${t.id}`;
   await sql`update mission_tasks set state = 'REPLACED', updated_at = now() where id = ${t.replaces}`;
+}
+
+/** What is left of each budgeted part the run belongs to, its own first. */
+export async function partBudgets(runId: string): Promise<{ title: string; budget: number; used: number }[]> {
+  const sql = await getSql();
+  const rows = await sql`select title, budget, used from part_budgets(${runId})`;
+  return rows.map((r) => ({ title: String(r.title), budget: Number(r.budget), used: Number(r.used) }));
+}
+
+/** The least that is left of the mission and of every part around the run, less
+ *  what the run has promised to its own unfinished parts. Parts beside those
+ *  around it may use some of it first: each call is checked against all of them. */
+export async function budgetLeft(runId: string): Promise<number> {
+  const sql = await getSql();
+  const [r] = await sql`select (m.mission_limits::json->>'costMicroUsd')::bigint as budget,
+      (select coalesce(sum(c.cost_micro_usd), 0) from model_calls c where c.mission_run_id = m.run_id) as used,
+      (select coalesce(sum(greatest(0, t.budget_micro_usd - (select coalesce(sum(c.cost_micro_usd), 0) from model_calls c where c.run_id in (select b.run_id from runs_below(t.run_id) b)))), 0)
+        from mission_tasks t where t.coordinator_run_id = s.run_id and t.state in ('PENDING', 'RUNNING') and t.budget_micro_usd is not null) as promised
+    from agent_sessions s join agent_sessions m on m.run_id = s.mission_run_id where s.run_id = ${runId}`;
+  const around = (await partBudgets(runId)).map((p) => p.budget - p.used);
+  return Math.min(Number(r.budget) - Number(r.used), ...around) - Number(r.promised);
+}
+
+/** What takes the place of a task may use what that has left of its budget. */
+export async function restOfBudget(task: MissionTask): Promise<number | null> {
+  if (task.budgetMicroUsd === null || !task.runId) return task.budgetMicroUsd;
+  const own = (await partBudgets(task.runId))[0];
+  return Math.max(0, own.budget - own.used);
+}
+
+/** Everything given out below a run, on all levels, with what each part has cost. */
+export async function tasksBelow(runId: string): Promise<(MissionTask & { costMicroUsd: number; runState: string | null; action: string | null })[]> {
+  const sql = await getSql();
+  const rows = await sql`select t.*, r.state as run_state, r.current_action,
+      (select coalesce(sum(c.cost_micro_usd), 0) from model_calls c where c.run_id in (select b.run_id from runs_below(t.run_id) b)) as cost
+    from mission_tasks t left join agent_runs r on r.id = t.run_id
+    where t.coordinator_run_id in (select b.run_id from runs_below(${runId}) b) order by t.created_at, t.id`;
+  return rows.map((r) => ({ ...mapTask(r), costMicroUsd: Number(r.cost), runState: text(r.run_state), action: text(r.current_action) }));
 }
 
 export async function chain(runId: string): Promise<string[]> {
@@ -110,11 +149,12 @@ export async function colleague(companyId: string, actorId: string): ReturnType<
   return people[0] ? { id: String(people[0].id), type: "human", name: String(people[0].name), available: true } : null;
 }
 
-export const missionDeps: Pick<OrgToolDeps, "colleague" | "tasks" | "chain" | "missionTasks" | "taskOfRun" | "addTask" | "patch" | "reviews" | "addReview"> = {
+export const missionDeps: Pick<OrgToolDeps, "colleague" | "tasks" | "chain" | "missionTasks" | "budgetLeft" | "taskOfRun" | "addTask" | "patch" | "reviews" | "addReview"> = {
   colleague,
   tasks: loadTasks,
   chain,
   missionTasks,
+  budgetLeft,
   taskOfRun: loadTaskOfRun,
   addTask,
   patch: loadPatchForReview,

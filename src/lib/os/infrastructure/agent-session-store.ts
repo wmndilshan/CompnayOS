@@ -1,6 +1,7 @@
 import { getSql } from "@/lib/db";
 import { newId } from "../domain/ids.ts";
 import type { AgentSession, AgentSessionStore, StoredMessage, Usage } from "../application/agent-session.ts";
+import { partBudgets } from "./mission-store.ts";
 import { loadMessage, loadToolExecutionsForRun } from "./store.ts";
 
 type Row = Record<string, unknown>;
@@ -124,6 +125,7 @@ export const sqlAgentSessionStore: AgentSessionStore = {
     const sql = await getSql();
     await sql`delete from model_holds where run_id = ${runId}`;
   },
+  partBudgets,
   usage: (runId) => usageBy("run_id", runId),
   missionUsage: (missionRunId) => usageBy("mission_run_id", missionRunId),
   async undigestedMessages(run) {
