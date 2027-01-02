@@ -24,9 +24,9 @@ Rust worker                        sandboxed, in the run's own git worktree
 - **Stops** (state `BLOCKED`, with the reason): a budget is used up (calls, tools, tokens, money, minutes, for the run and for the mission), the same result five times, eight failures in a row, three replies without an action, no model available, or the agent asks for help. A person can answer and resume, with more budget if needed.
 - **People** can pause, cancel, take over, send a message, decide approvals and look at every patch while it runs. Taking over parks the run; it goes on when it is given back.
 - **Alone or with a team.** An agent with reports decides after a short look: one connected change is done alone, large independent parts are given out. It is told what earlier work in the repository took. Whoever starts the work can fix this with `strategy` (`auto`, `solo`, `team`). No extra model call is made for the choice.
-- **Missions.** Each task is a run in its own worktree. Someone who was given a task can split it again, three levels deep at most, and never to someone who waits for it. A task of an agent who becomes unavailable goes to a colleague with the same role, together with the work so far.
+- **Missions.** Each task is a run in its own worktree. Someone who was given a task can split it again, three levels deep at most, and never to someone who waits for it. A part can have a budget (`budgetUsd`): it covers everything handed on below it, is never more than its giver has left, and is checked before every model call for all parts around a run. A part that has used it up ends as failed and the giver is told. The run page shows the parts on all levels with their state and cost; pausing any run pauses what works for it. A task of an agent who becomes unavailable goes to a colleague with the same role, together with the work so far.
 - **Reviews** are arranged by the runtime, not by the model. Every part of a mission is reviewed by someone who had no part in it, and enters the coordinator's worktree only with an approval of exactly those bytes. Work of a single agent needs the same when `patch-risk.ts` finds a reason in the patch itself: access control, stored data, delivery, dependencies, fewer tests, much code, or no checks. `COMPANYOS_REVIEW=always` asks for it every time. A changed patch needs a new review. A review that breaks off is given to someone else once; if nobody can do it, a person decides. A rejected part of a mission goes back to its author once by itself, with the findings; after that the coordinator decides.
-- **Knowledge.** An agent can propose a convention, a decision or a pitfall of the repository, with the evidence and the files it is about. A person confirms or retires it on the repositories page. Only confirmed entries are told to later runs, and an entry says so when one of its files has changed since. Nothing an agent proposes changes a policy, a skill or an authority rule.
+- **Knowledge.** An agent can propose a convention, a decision or a pitfall of the repository, with the evidence and the files it is about. A person confirms or retires it on the repositories page. Only confirmed entries are told to later runs. Colleagues in the same mission who start afterwards are told a proposal too, marked as unconfirmed. An entry says so when one of its files has changed since. Nothing an agent proposes changes a policy, a skill or an authority rule.
 - **Load.** Programs wait for their place in the worker, which sets aside memory and cores before it starts one ([rust-execution-runtime.md §8](rust-execution-runtime.md)). A run has a priority (normal, urgent, first) that only changes the order. A run that could not get a place for ten minutes tries again later; that is not a failure of its work. The health page shows what the machine has promised and who waits.
 - **Outages.** While the execution worker does not answer, a run waits up to 90 seconds without calling a model, then goes on or is blocked for a person. On SIGTERM the app gives its runs back, so that the next process takes them at once.
 - **Delivery.** A person approves a patch, and then, as a separate step, can have it put on a local branch `companyos/<patch>`: one commit on the base that was checked, with the evidence in its message. No checkout and no existing branch is touched. The console says whether the repository has moved on and whether the change still fits.
@@ -46,7 +46,10 @@ request is open, start the app somewhere else and set `COMPANYOS_AGENT_DRIVER=of
 | `scripts/eval-reviews.ts` | Whether reviewers find planted defects and let sound patches through. |
 | `scripts/verify-publishing.ts` | Publishing and merging against a stand-in for GitHub that keeps a real repository. No proof of how GitHub itself behaves. |
 | `scripts/verify-service.ts` | Checks with a PostgreSQL of their own. |
+| `scripts/verify-workbench.ts` | Terminals, the Studio's functions, taking over and handing back, with a scripted model. |
+| `scripts/verify-environment.ts` | A project with npm packages, PostgreSQL, Redis, an API and a worker, from preparing it to the local branch, through two crashes. Uses the npm registry. |
 | `scripts/verify-postgres.ts`, `scripts/verify-backup.ts` | The control plane on a real PostgreSQL server; a backup, a lost database and the way back. |
+| `scripts/eval-hostile-sessions.ts` | Bombs in terminals and services. **Only in a disposable virtual machine.** |
 | `scripts/eval-overload.ts` | Many heavy programs at once. **Only in a disposable virtual machine.** |
 
 ## Backup and restore
@@ -67,8 +70,24 @@ Not in it, on purpose: the **credential key** (keep it somewhere else; without i
 stored credentials must be entered again) and the **git repositories**. Work in an
 agent's worktree that was not yet taken as a patch is in neither.
 
-Not possible yet: installing dependencies over the network, services other than
-PostgreSQL, code hosts other than GitHub, and an interactive terminal.
+## The workspace: terminals, packages, services and people
+
+There is one workspace per run: its git worktree. The agent's tools, terminals, checks,
+the Studio and the patch all work on that same folder, and who may change it is decided
+in one place (`infrastructure/workbench.ts`).
+
+- **Studio** (run page → Open studio): files, editor with definitions, references and errors from the worker's code index, terminals, checks, packages and a comparison with the base. It always shows the worktree as it is now. Saving names the content that was read; if someone changed the file meanwhile, the save is refused.
+- **One writer at a time.** A person can look while the agent works, and change things only after taking the run over. Handing it back tells the agent which files changed. Checks and reviews from before a person's change do not count any more.
+- **Terminals.** A real terminal (PTY) in the `TERMINAL` sandbox profile, without a network, with the services that the repository's tests have. At most three per run and twelve hours each. They survive a restart of the app, and the screen continues where it was; they end with the worker, and the console says so. Opening and closing are audited; **what is typed is not**.
+- **Agents** get a terminal (`terminal.exec`) and may install packages (`package.install`) only where the repository allows it (console → Repositories → Also allowed). Both are off at first. What a shell changes is compared with what the agent was allowed to do: a deletion nobody approved, or a path outside its rights, stops the run from finishing.
+- **Packages** come from the lock file, for npm, pnpm, Python, Cargo and Go, and only from registries the worker's operator allowed. See [rust-execution-runtime.md §5.10](rust-execution-runtime.md).
+- **Services** for tests and terminals: PostgreSQL, Redis, and programs of the repository itself. They live and end with the sandbox that needs them.
+
+**Limits.** Programs in a worktree can read every tracked file, so a secret that was
+*committed* can be read there, although the file tools withhold it. Keep secrets out of
+the repository. There is no graphical debugger; `node inspect` works in a terminal. Not
+possible: code hosts other than GitHub, containers, and several projects with lock
+files of their own in one repository.
 
 ## History of the runtime
 

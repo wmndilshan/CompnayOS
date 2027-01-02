@@ -4,6 +4,7 @@ import { newId, isoNow } from "../domain/ids.ts";
 import type { CodingWorkspace, CodingWorkspaceState, CleanupPolicy } from "../application/coding-workspace.ts";
 import type { CodingWorkspacePort } from "../application/developer-tool-runtime.ts";
 import {
+  checkServices,
   DEVELOPER_TOOL_IDS,
   isDeveloperToolId,
   type CheckService,
@@ -99,7 +100,7 @@ export class SqlRepositoryToolConfigStore implements RepositoryToolConfigPort {
       program: row.program,
       args: parseArgs(row.args, context),
       selectors: parseSelectors(row.selectors, context),
-      services: parseArgs(row.services, context) as CheckService[],
+      services: checkServices.parse(JSON.parse(row.services)),
       enabled: Boolean(row.enabled),
     };
   }
@@ -151,7 +152,7 @@ export async function listRepositoryToolCommands(repositoryId: string): Promise<
     program: row.program,
     args: parseArgs(row.args, `repository_tool_commands ${repositoryId}/${row.tool_id}`),
     selectors: parseSelectors(row.selectors, `repository_tool_commands ${repositoryId}/${row.tool_id}`),
-    services: parseArgs(row.services, `repository_tool_commands ${repositoryId}/${row.tool_id}`) as CheckService[],
+    services: checkServices.parse(JSON.parse(row.services)),
     enabled: Boolean(row.enabled),
   }));
 }

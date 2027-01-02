@@ -18,6 +18,9 @@ pub enum Source {
     Stderr,
 }
 
+/// What keeping a chunk takes beside its bytes: a terminal sends single letters.
+const CHUNK_COST: usize = 64;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chunk {
     pub source: Source,
@@ -28,17 +31,26 @@ pub struct Chunk {
 
 #[derive(Default)]
 struct State {
-    chunks: VecDeque<(Source, Vec<u8>)>,
+    /// With where each one begins.
+    chunks: VecDeque<(Source, u64, Vec<u8>)>,
     held: usize,
-    /// Chunks and bytes that are no longer in `chunks`.
+    /// Chunks that are no longer in `chunks`.
     gone: u64,
-    gone_bytes: u64,
+    written: u64,
     done: bool,
+}
+
+/// What somebody does at a terminal.
+pub enum Input {
+    Data(Vec<u8>),
+    Size(super::terminal::Size),
 }
 
 #[derive(Default)]
 pub struct Feed {
     state: Mutex<State>,
+    /// Only while the execution is a terminal.
+    input: Mutex<Option<std::sync::mpsc::SyncSender<Input>>>,
     changed: Notify,
 }
 
@@ -46,7 +58,7 @@ pub struct Feed {
 #[derive(Default)]
 pub struct Position {
     chunk: u64,
-    gone_bytes: u64,
+    seen: u64,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -54,18 +66,39 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Feed {
+    /// How many bytes have come so far.
+    pub fn written(&self) -> u64 {
+        lock(&self.state).written
+    }
+
     pub fn push(&self, source: Source, data: &[u8]) {
         let mut state = lock(&self.state);
-        state.held += data.len();
-        state.chunks.push_back((source, data.to_vec()));
+        let start = state.written;
+        state.held += data.len() + CHUNK_COST;
+        state.written += data.len() as u64;
+        state.chunks.push_back((source, start, data.to_vec()));
         while state.held > BACKLOG_BYTES && state.chunks.len() > 1 {
-            let (_, old) = state.chunks.pop_front().expect("more than one chunk");
-            state.held -= old.len();
+            let (_, _, old) = state.chunks.pop_front().expect("more than one chunk");
+            state.held -= old.len() + CHUNK_COST;
             state.gone += 1;
-            state.gone_bytes += old.len() as u64;
         }
         drop(state);
         self.changed.notify_waiters();
+    }
+
+    pub fn accept_input(&self, to: std::sync::mpsc::SyncSender<Input>) {
+        *lock(&self.input) = Some(to);
+    }
+
+    pub fn refuse_input(&self) {
+        *lock(&self.input) = None;
+    }
+
+    /// False when this is no terminal, or its program reads nothing any more.
+    pub fn send(&self, input: Input) -> bool {
+        lock(&self.input)
+            .as_ref()
+            .is_some_and(|to| to.try_send(input).is_ok())
     }
 
     fn finish(&self) {
@@ -82,17 +115,12 @@ impl Feed {
             changed.as_mut().enable();
             {
                 let state = lock(&self.state);
-                let mut dropped = 0;
-                if at.chunk < state.gone {
-                    dropped = state.gone_bytes - at.gone_bytes;
-                    at.chunk = state.gone;
-                }
-                if let Some((source, data)) = state.chunks.get((at.chunk - state.gone) as usize) {
+                at.chunk = at.chunk.max(state.gone);
+                let next = state.chunks.get((at.chunk - state.gone) as usize);
+                if let Some((source, start, data)) = next {
+                    let dropped = start - at.seen;
                     at.chunk += 1;
-                    // Everything up to and including this one has been seen.
-                    let before = (at.chunk - state.gone) as usize;
-                    let seen = state.chunks.iter().take(before).map(|(_, d)| d.len());
-                    at.gone_bytes = state.gone_bytes + seen.sum::<usize>() as u64;
+                    at.seen = start + data.len() as u64;
                     return Some(Chunk {
                         source: *source,
                         data: data.clone(),
@@ -119,6 +147,12 @@ impl OutputHub {
     pub fn feed(&self, execution_id: &str) -> Arc<Feed> {
         let mut feeds = lock(&self.feeds);
         Arc::clone(feeds.entry(execution_id.to_string()).or_default())
+    }
+
+    /// False for an execution nobody knows, or that takes no input.
+    pub fn send(&self, execution_id: &str, input: Input) -> bool {
+        let feed = lock(&self.feeds).get(execution_id).cloned();
+        feed.is_some_and(|feed| feed.send(input))
     }
 
     pub fn finish(&self, execution_id: &str) {
@@ -178,7 +212,7 @@ mod tests {
     #[tokio::test]
     async fn a_slow_watcher_is_told_how_much_it_missed() {
         let feed = Feed::default();
-        let block = vec![b'x'; BACKLOG_BYTES / 4];
+        let block = vec![b'x'; BACKLOG_BYTES / 4 - CHUNK_COST];
         let mut at = Position::default();
         feed.push(Source::Stdout, &block);
         assert_eq!(feed.next(&mut at).await.unwrap().dropped, 0);

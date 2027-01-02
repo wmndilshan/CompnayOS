@@ -94,7 +94,15 @@ export interface AgentLoopDeps {
   /** Makes the run's worktree if it is not there yet. */
   prepareWorkspace(run: AgentRun, session: AgentSession): Promise<void>;
   changedFiles(runId: string): Promise<string[]>;
-  capture(runId: string): Promise<{ id: string; patchSha256: string } | null>;
+  capture(runId: string): Promise<{ id: string; patchSha256: string; files: { path: string; changeType: string }[] } | null>;
+  /** Tools that the repository does not permit. */
+  notPermitted(session: AgentSession): Promise<string[]>;
+  /** Ends the agent's own terminals, so that nothing changes files any more. */
+  closeTerminals(runId: string): Promise<unknown>;
+  /** When people last changed files of this run. */
+  lastChangeByPeople(runId: string): Promise<string | null>;
+  /** Why this agent may not hand in these files, or null. */
+  overstepped(runId: string, agent: LoopAgent, files: { path: string; changeType: string }[]): Promise<string | null>;
   org: Pick<OrgToolDeps, "tasks" | "taskOfRun" | "patch" | "reviews">;
 }
 
@@ -285,7 +293,7 @@ class Drive {
         ...CHECKS.filter((id) => !checks.some((c) => c.toolId === id)),
         ...(team.length ? [] : ["task.assign", "task.list", "task.integrate"]),
         ...(isReview(session) ? ["file.delete"] : ["review.submit"]),
-        ...(session.repositoryId ? [] : [...agent.tools.filter((id) => /^(code|lsp|search|file|git|rag|sandbox)\./.test(id)), ...CHECKS]),
+        ...(session.repositoryId ? await deps.notPermitted(session) : [...agent.tools.filter((id) => /^(code|lsp|search|file|git|rag|sandbox|terminal|package)\./.test(id)), ...CHECKS]),
       ],
       coordinates: team.length > 0,
     });
@@ -295,6 +303,9 @@ class Drive {
     const system: ModelMessage = { role: "system", content: systemPrompt(agent, session, team, rules, checks.map((c) => c.toolId).filter((id) => agent.tools.includes(id))) };
     const models = deps.model.modelsFor(agent.role, session.purpose);
 
+    // Before the first model call, because only a run that is EXECUTING can be paused.
+    run = await this.current();
+    if (run.state === "PLANNING") await deps.runtime.advanceAgentRun(run, { to: "EXECUTING", reason: "Working", step: "READING" });
     for (;;) {
       await deps.checkpoints.processCheckpoint(this.runId, "AFTER_TOOL");
       run = await this.current();
@@ -309,7 +320,6 @@ class Drive {
       await this.takeInMessages(run);
       const open = unanswered(this.messages);
       if (open) {
-        if (run.state === "PLANNING") run = await deps.runtime.advanceAgentRun(run, { to: "EXECUTING", reason: "Working", step: "READING" });
         await this.answer(open, idOf);
         await this.stopWhenStuck();
         continue;
@@ -356,6 +366,8 @@ class Drive {
     const mission = (await sessions.load(now.missionRunId)) ?? now;
     const all = limitReached(mission.missionLimits, await sessions.missionUsage(now.missionRunId));
     if (all) await this.stop("BUDGET_EXHAUSTED", `The mission's limit is reached: ${all}.`);
+    const part = (await sessions.partBudgets(this.runId)).find((p) => p.used >= p.budget);
+    if (part) await this.stop("BUDGET_EXHAUSTED", `The budget of "${part.title}" is used up: $${(part.used / 1e6).toFixed(4)} of $${(part.budget / 1e6).toFixed(4)}, with everything handed on below it.`);
   }
 
   /** Colleagues share the mission's budget. Without this, all of them could pass
@@ -410,7 +422,6 @@ class Drive {
     this.cutOff = reply.finish === "length" && !calls.length;
     const stored = await this.append({ role: "assistant", content: message.content, ...(calls.length ? { toolCalls: calls } : {}) });
     if (opaque) this.opaque.set(`${this.runId}:${stored!.seq}`, opaque);
-    if (run.state === "PLANNING") await deps.runtime.advanceAgentRun(await this.current(), { to: "EXECUTING", reason: "Working", step: "READING" });
     if (calls.length) return;
 
     const spoken = this.messages.filter((m) => m.role !== "user");
@@ -530,14 +541,23 @@ class Drive {
     let patchId: string | null = null;
     // A reviewer's worktree holds someone else's patch, which was checked already.
     if (session.repositoryId && !isReview(session)) {
-      const before = await deps.capture(this.runId);
+      if (history.some((e) => e.toolId === "terminal.exec")) await deps.closeTerminals(this.runId);
+      const tooLarge = (error: Error) => {
+        if (/PATCH_TOO_LARGE/.test(error.message)) return error.message;
+        throw error;
+      };
+      const before = await deps.capture(this.runId).catch(tooLarge);
+      if (typeof before === "string") return refuse(`${before}. Output of builds and installations does not belong in the change: name it in .gitignore or remove it.`);
       if (before) {
         patchId = before.id;
+        const overstepped = await deps.overstepped(this.runId, this.agent, before.files);
+        if (overstepped) return refuse(overstepped);
+        const byPeople = (await deps.lastChangeByPeople(this.runId)) ?? "";
         const configured = (await deps.checks(session.repositoryId)).map((c) => c.toolId);
         const missing = configured.filter((id) => !this.agent.tools.includes(id));
         if (missing.length) return refuse(`You changed files but may not run ${missing.join(", ")}, so nobody has checked them. Escalate, or have a colleague who may do this work.`);
         verification.state = configured.length ? "passed" : "no_checks_configured";
-        const lastChange = history.filter((e) => changesFiles(e.toolId) && e.state !== "DENIED").map((e) => e.updatedAt).sort().at(-1) ?? "";
+        const lastChange = history.filter((e) => changesFiles(e.toolId) && e.state !== "DENIED").map((e) => e.updatedAt).concat(byPeople).sort().at(-1) ?? "";
         for (const toolId of CHECKS.filter((id) => configured.includes(id))) {
           // A whole run of the check that passed after the last change still counts.
           const earlier = history.filter((e) => e.toolId === toolId && e.state === "SUCCEEDED" && !Object.keys(e.input).length && e.createdAt > lastChange).at(-1);
@@ -554,7 +574,7 @@ class Drive {
         const after = await deps.capture(this.runId);
         if (after?.patchSha256 !== before.patchSha256) return refuse("Running the checks changed files in the worktree. Look at git_diff, keep or undo those changes, and finish again.");
         // What a team made has been reviewed part by part.
-        if (history.some((e) => changesFiles(e.toolId) && e.toolId !== "task.integrate" && e.state === "SUCCEEDED")) {
+        if (byPeople || history.some((e) => changesFiles(e.toolId) && e.toolId !== "task.integrate" && e.state === "SUCCEEDED")) {
           const review = await deps.ownReview(session, before.id, configured.length);
           if (review.state === "waiting") {
             await deps.runtime.advanceAgentRun(await this.current(), { to: "EXECUTING", reason: "Waiting for an independent review", step: "REVIEWING" });
@@ -581,7 +601,8 @@ class Drive {
     if (isReview(this.session) && !history.some((e) => e.toolId === "review.submit" && e.state === "SUCCEEDED")) return "Give your verdict with review_submit first.";
     const tasks = new Map((await org.tasks(this.runId)).map((t) => [t.id, t]));
     if (!tasks.size) return null;
-    const open = [...tasks.values()].filter((t) => t.state === "PENDING" || t.state === "RUNNING");
+    // The review of its own patch was asked for by the runtime: `finish` waits for that.
+    const open = [...tasks.values()].filter((t) => t.reviewOf !== this.runId && (t.state === "PENDING" || t.state === "RUNNING"));
     if (open.length) return `These tasks are not done: ${open.map((t) => t.id).join(", ")}. Use wait_for_team.`;
     const integrated = history.filter((e) => e.toolId === "task.integrate" && e.state === "SUCCEEDED").flatMap((e) => e.input.taskIds as unknown as string[]);
     for (const id of integrated) integrated.push(...[...tasks.values()].filter((t) => t.replaces === id).map((t) => t.id)); // grows while it is walked
@@ -611,7 +632,7 @@ function briefing(session: AgentSession, experience: string | null, facts: strin
     `Objective:\n${session.objective}`,
     session.acceptance && `It is done when:\n${session.acceptance}`,
     session.repositoryId ? `You work in your own copy (a git worktree) of the repository at commit ${session.baseCommit?.slice(0, 12)}. All paths are relative to its root.` : "No repository belongs to this work.",
-    facts && `Known about this repository. People confirmed it; what the code says now still comes first:\n${facts}`,
+    facts && `Known about this repository. People confirmed it, unless it says otherwise; what the code says now still comes first:\n${facts}`,
     experience && `From the records of this repository: ${experience}`,
   ].filter(Boolean).join("\n\n");
 }

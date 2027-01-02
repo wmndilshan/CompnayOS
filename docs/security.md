@@ -23,6 +23,27 @@ apart, and each has its own place in the code:
 
 `scripts/verify-trust-boundary.ts` attacks a running server over HTTP: no session, foreign organization, too small a role, a named foreign actor, a second decision on an approval, a call to the worker without its token.
 
+## Credentials that are in a repository
+
+People commit secrets by mistake. An agent that reads such a file must not pass them on.
+
+| Where | What happens |
+|---|---|
+| A mission starts | The worktree is searched for known forms and for files such as `.env`. The audit log names the places and kinds (`secrets.found`), never values, or says that the search failed (`secrets.not_checked`) |
+| A model is asked | In every message and every tool argument, what looks like a credential becomes `[hidden: kind]` |
+| A tool result, log or audit entry is stored | The same |
+| An agent finishes | A patch that adds a credential is refused, with the file and kind |
+| A terminal ends | The audit log has who, when, the outcome, and how many lines and bytes were typed and shown. Not what: that can be a password |
+| Packages are installed | The only way out is a proxy to the registries the operator allowed: no other host, address, port or direct connection |
+
+Known forms are private keys, the key formats of common services, signed tokens, passwords in addresses and values assigned to names like `API_KEY`. What this does **not** do:
+
+- A secret without such a form is not recognised, nor one that a program has encoded or split. A program in the worktree can read whatever is committed there and print it so.
+- The proxy to the registries sees host names, not content. Whoever may have packages installed can put text into the name of a package, and the registry learns it. That is why an agent's installs need a person's approval.
+- On this machine values stay readable to the owner: in the repository, in the worker's record store (`records.sqlite3`, mode 0600) and in stored patches.
+
+So replace a committed credential; do not rely on its being hidden.
+
 ## The credential key
 
 Stored credentials are sealed (AES-256-GCM) with a key that is not in the database, and each seal names its row, so a secret moved to another company's row does not open.

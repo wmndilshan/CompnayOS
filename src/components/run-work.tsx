@@ -38,7 +38,7 @@ export function RunWork({ run }: { run: AgentRun }) {
           </SpaceBetween>
         </Container>
       ) : null}
-      {w.tasks.length ? <Team tasks={w.tasks} /> : null}
+      {w.tasks.length ? <Team runId={run.id} tasks={w.tasks} /> : null}
       {w.patches.length ? <Changes runId={run.id} patches={w.patches} /> : null}
       <Conversation work={w} />
       <Usage work={w} />
@@ -101,18 +101,29 @@ function Steering({ run, work }: { run: AgentRun; work: Work }) {
   );
 }
 
-function Team({ tasks }: { tasks: Work["tasks"] }) {
+function Team({ runId, tasks }: { runId: string; tasks: Work["tasks"] }) {
+  const [closed, setClosed] = useState<string[]>([]);
+  const below = (id: string | null) => (id ? tasks.filter((t) => t.coordinatorRunId === id) : []);
+  const counted = tasks.filter((t) => t.state !== "REPLACED" && t.state !== "CANCELLED");
   return (
     <Table
-      header={<Header variant="h2" counter={`(${tasks.length})`}>Team</Header>}
+      header={<Header variant="h2" counter={`(${counted.filter((t) => t.state === "DONE").length} of ${counted.length} done)`}>Team</Header>}
       columnDefinitions={[
         { id: "title", header: "Task", cell: (t) => (t.runId ? <Link to="/runs/$runId" params={{ runId: t.runId }}>{t.title}</Link> : t.title) },
         { id: "agent", header: "Agent", cell: (t) => t.agent },
         { id: "state", header: "State", cell: (t) => <StatusIndicator type={TASK_STATUS[t.state]}>{t.state}</StatusIndicator> },
         { id: "now", header: "Now", cell: (t) => (t.state === "RUNNING" ? `${t.runState}: ${t.action}` : t.state === "PENDING" && t.dependsOn.length ? "Waits for other tasks" : "—") },
+        { id: "cost", header: "Cost, with its parts", cell: (t) => `${dollars(t.costMicroUsd)}${t.budgetMicroUsd === null ? "" : ` of ${dollars(t.budgetMicroUsd)}`}` },
         { id: "report", header: "Report", cell: (t) => (t.summary ? <ExpandableSection headerText={t.summary.split("\n")[0].slice(0, 80)}><span style={{ whiteSpace: "pre-wrap" }}>{t.summary}</span></ExpandableSection> : "—") },
       ]}
-      items={tasks}
+      items={below(runId)}
+      trackBy="id"
+      expandableRows={{
+        getItemChildren: (t) => below(t.runId),
+        isItemExpandable: (t) => below(t.runId).length > 0,
+        expandedItems: tasks.filter((t) => !closed.includes(t.id)),
+        onExpandableItemToggle: ({ detail: { item, expanded } }) => setClosed((now) => (expanded ? now.filter((id) => id !== item.id) : [...now, item.id])),
+      }}
     />
   );
 }

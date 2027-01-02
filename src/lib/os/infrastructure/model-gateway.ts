@@ -9,6 +9,7 @@ import {
   type ModelToolCall,
   type ModelUsage,
 } from "../ports/agent-model.ts";
+import { hideSecrets } from "../domain/secret-text.ts";
 import { loadCatalogue, type ModelCatalogue } from "./model-catalogue.ts";
 
 /** The one place that talks to model providers for agents: it holds the keys,
@@ -282,20 +283,21 @@ function priced(wire: NonNullable<WireChunk["usage"]>, model: Model): ModelUsage
   return { inputTokens, cachedTokens, outputTokens, costMicroUsd: Math.ceil((inputTokens - cachedTokens) * input + cachedTokens * cached + outputTokens * output) };
 }
 
+/** The last place before a provider: whatever brought a credential here, it goes no further. */
 function toWire(message: ModelMessage, provider: string): Record<string, unknown> {
-  if (message.role === "tool") return { role: "tool", tool_call_id: message.toolCallId, content: message.content };
-  if (message.role !== "assistant") return { role: message.role, content: message.content };
+  if (message.role === "tool") return { role: "tool", tool_call_id: message.toolCallId, content: hideSecrets(message.content) };
+  if (message.role !== "assistant") return { role: message.role, content: hideSecrets(message.content) };
   const own = message.opaque?.provider === provider ? (message.opaque.data as { reasoning?: string; extras?: Record<string, unknown> }) : undefined;
   return {
     role: "assistant",
-    content: message.content,
+    content: hideSecrets(message.content),
     ...(own?.reasoning ? { reasoning_content: own.reasoning } : {}),
     ...(message.toolCalls?.length
       ? {
           tool_calls: message.toolCalls.map((c) => ({
             id: c.id,
             type: "function",
-            function: { name: c.name, arguments: c.arguments },
+            function: { name: c.name, arguments: hideSecrets(c.arguments) },
             // Gemini refuses a call without a signature. This value is its
             // documented stand-in for one that was lost or came from elsewhere.
             ...(provider === "gemini" ? { extra_content: own?.extras?.[c.id] ?? { google: { thought_signature: "skip_thought_signature_validator" } } } : {}),

@@ -125,6 +125,8 @@ pub enum Query {
     },
     /// What is this repository built and tested with?
     Environment {},
+    /// Every file that can be read here, for a person who looks around.
+    Files {},
     /// The text of a file, with the hash an edit of it must name.
     Read {
         path: String,
@@ -195,7 +197,7 @@ impl Query {
                 path: Some(one), ..
             } => one,
             Query::Impact { .. } => return Err("give a path, a symbol or both".into()),
-            Query::Environment {} => return Ok(()),
+            Query::Environment {} | Query::Files {} => return Ok(()),
         };
         if text.trim().is_empty() || text.chars().count() > MAX_QUERY_CHARS {
             return Err(format!(
@@ -284,6 +286,12 @@ impl Query {
                 budget_tokens.unwrap_or(8_000).clamp(200, MAX_BUDGET_TOKENS),
             ),
             Query::Impact { path, symbol } => ws.impact(path.as_deref(), symbol.as_deref()),
+            // shortcut: 20,000 names, page them when a repository has more.
+            Query::Files {} => {
+                let files = ws.paths()?;
+                let shown = &files[..files.len().min(20_000)];
+                Ok(json!({ "total": files.len(), "files": shown }))
+            }
             Query::Environment {} => {
                 let files = ws.paths()?;
                 let detect = || Ok(super::environment::detect(&files, |path| ws.text(path)));

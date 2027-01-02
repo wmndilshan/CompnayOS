@@ -41,14 +41,17 @@ export async function decideKnowledge(id: string, from: Knowledge["state"], to: 
   return (await sql`update knowledge set state = ${to}, decided_by = ${actorId}, decided_at = now() where id = ${id} and state = ${from} returning id`).length > 0;
 }
 
-/** The confirmed facts, as a run is told them. One whose files have changed
- *  says so: it may still hold. */
-export async function knownFacts(repositoryId: string, hashOf: (path: string) => Promise<string | null>): Promise<string | null> {
+/** The confirmed facts, as a run is told them, and what colleagues in the same
+ *  mission proposed, which goes no further until a person confirms it. One whose
+ *  files have changed says so: it may still hold. */
+export async function knownFacts(repositoryId: string, missionRunId: string, hashOf: (path: string) => Promise<string | null>): Promise<string | null> {
+  const sql = await getSql();
+  const mission = new Set((await sql`select run_id from agent_sessions where mission_run_id = ${missionRunId}`).map((r) => String(r.run_id)));
   // shortcut: the newest 20; choose by relevance to the objective when repositories collect more.
-  const facts = (await loadKnowledge(repositoryId)).filter((k) => k.state === "CONFIRMED").slice(0, SHOWN);
+  const facts = (await loadKnowledge(repositoryId)).filter((k) => k.state === "CONFIRMED" || (k.state === "PROPOSED" && mission.has(k.runId))).slice(0, SHOWN);
   const lines = await Promise.all(facts.map(async (k) => {
     const changed = (await Promise.all(k.files.map(async (f) => ((await hashOf(f.path)) === f.hash ? null : f.path)))).filter(Boolean);
-    return `- (${k.kind}) ${k.statement}${changed.length ? ` [${changed.join(", ")} changed since; check that it still holds]` : ""}`;
+    return `- (${k.kind}) ${k.statement}${k.state === "PROPOSED" ? " [a colleague in this mission says so; nobody has confirmed it]" : ""}${changed.length ? ` [${changed.join(", ")} changed since; check that it still holds]` : ""}`;
   }));
   return lines.join("\n") || null;
 }

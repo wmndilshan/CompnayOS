@@ -18,6 +18,7 @@ const groups = [
       // The real suites only. src/lib/os/*.test.ts and runtime/*.test.ts are
       // re-export shims, which would run every test here a second time.
       "src/lib/os/{application,domain,infrastructure}/**/*.test.ts",
+      "scripts/agent-eval/*.test.ts",
     ],
   },
 ];

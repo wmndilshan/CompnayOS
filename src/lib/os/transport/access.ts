@@ -48,6 +48,7 @@ const COMPANY_OF = {
   job: "select payload::jsonb->>'companyId' as company_id from runtime_jobs where id = $1",
   knowledge: "select company_id from knowledge where id = $1",
   patch: "select a.company_id from patch_artifacts p join agent_runs r on r.id = p.agent_run_id join agents a on a.id = r.agent_id where p.id = $1",
+  terminal: "select company_id from terminal_sessions where id = $1",
   repository: "select p.company_id from repositories r join projects p on p.id = r.project_id where r.id = $1",
 } as const;
 

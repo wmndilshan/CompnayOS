@@ -16,10 +16,12 @@ use crate::errors::ErrorCode;
 use crate::execution::{
     Disposition, Engine, ExecuteInput, Status, PROTOCOL_VERSION, RUNTIME_VERSION,
 };
-use crate::process::output::{Position, Source};
+use crate::process::output::{Input, Position, Source};
 
 /// A watch creates an entry before the id is known to be real.
 const MAX_WATCHED_ID: usize = 512;
+/// One paste. A longer one is sent in parts.
+const MAX_INPUT: usize = 64 * 1024;
 
 pub mod pb {
     tonic::include_proto!("companyos.execution.v1");
@@ -30,7 +32,7 @@ use pb::{
     CancelRequest, CancelResponse, ExecuteRequest, ExecuteResponse,
     ExecutionDisposition as PbDisposition, ExecutionError as PbError,
     ExecutionMetrics as PbMetrics, ExecutionStatus as PbStatus, HealthRequest, HealthResponse,
-    OutputChunk, OutputSource, Resources, WatchRequest,
+    InputRequest, InputResponse, OutputChunk, OutputSource, Resources, WatchRequest,
 };
 
 fn to_pb_disposition(disposition: Disposition) -> PbDisposition {
@@ -255,6 +257,28 @@ impl ExecutionRuntime for ExecutionRuntimeService {
             engine.outputs.leave(&req.execution_id, feed);
         });
         Ok(Response::new(Watching(receive)))
+    }
+
+    async fn input(
+        &self,
+        request: Request<InputRequest>,
+    ) -> Result<Response<InputResponse>, TonicStatus> {
+        let req = request.into_inner();
+        if let Some(message) = check_protocol(req.protocol_version) {
+            return Err(TonicStatus::failed_precondition(message));
+        }
+        if req.data.len() > MAX_INPUT {
+            return Err(TonicStatus::invalid_argument("too much input at once"));
+        }
+        let send = |input| self.engine.outputs.send(&req.execution_id, input);
+        let sized = match (u16::try_from(req.cols), u16::try_from(req.rows)) {
+            (Ok(cols @ 1..), Ok(rows @ 1..)) => {
+                send(Input::Size(crate::process::terminal::Size { cols, rows }))
+            }
+            _ => true,
+        };
+        let accepted = sized && (req.data.is_empty() || send(Input::Data(req.data)));
+        Ok(Response::new(InputResponse { accepted }))
     }
 
     async fn health(

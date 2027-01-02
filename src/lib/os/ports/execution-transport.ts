@@ -13,7 +13,7 @@ import type {
   TransportOutcomeClass,
 } from "../application/execution-attempt.ts";
 import type { DispositionedResult } from "../infrastructure/execution-record.ts";
-import type { ExecutionRequest, ExecutionRuntimePort } from "./execution-runtime.ts";
+import type { ExecutionRequest, ExecutionRuntimePort, TerminalInput } from "./execution-runtime.ts";
 
 /* ---------------------------------------------------------------------------
  * Transport reconciliation (Phase D Slice 11 §11/§12/§13/§19/§24/§46).
@@ -105,6 +105,15 @@ export class ReconcilingExecutionRuntime implements ExecutionRuntimePort {
 
   async cancel(executionId: string): Promise<void> {
     await this.inner.cancel?.(executionId);
+  }
+
+  async input(executionId: string, input: TerminalInput): Promise<boolean> {
+    if (!this.inner.input) throw new Error("Terminals need the Rust worker (EXECUTION_RUNTIME=rust-grpc).");
+    return this.inner.input(executionId, input);
+  }
+
+  async watch(...args: Parameters<NonNullable<ExecutionRuntimePort["watch"]>>): Promise<void> {
+    await this.inner.watch?.(...args);
   }
 
   /** Releases the wrapped runtime's resources, if it holds any. The gRPC

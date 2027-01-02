@@ -74,6 +74,7 @@ export const CAPABILITY_IDEMPOTENCY: Record<ExecutionKind, IdempotencyClass> = {
   // theoretical: an orphaned STARTED process.exec record is never re-run
   // automatically, because the alternative is a duplicated real-world effect.
   "process.exec": "NON_IDEMPOTENT",
+  "environment.prepare": "NON_IDEMPOTENT",
 
   /* --- the Git family (Slice 14 §11/§60/§61) --------------------------- */
 

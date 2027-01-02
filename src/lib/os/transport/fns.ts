@@ -2,6 +2,7 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { AUTHORITY_ACTIONS } from "../domain/runtime-types.ts";
 import { authorityLevelOf, MEMBER_ROLES, roleCan } from "../domain/membership.ts";
+import { checkServices } from "../application/developer-tools.ts";
 import * as org from "../infrastructure/org-store.ts";
 import { AccessError, callerMiddleware, companyScope, requireAccess, requireOrg, type Caller } from "./access.ts";
 
@@ -252,7 +253,7 @@ export const postResumeAgentRun = post
   .validator(z.object({ runId: id, message: z.string().trim().max(8_000).optional(), limits: limits.optional(), missionLimits: limits.optional() }))
   .handler(async ({ data, context }) => {
     const { actorId } = await requireAccess(context.caller, "run", data.runId, "operate");
-    const { agentRuntime, authorityGate, loadAgentRun, mailbox } = await import("../application/composition-root.ts");
+    const { agentRuntime, authorityGate, loadAgentRun, mailbox, workbench, workspaceManager } = await import("../application/composition-root.ts");
     const { agentDriver, missionRuns } = await import("../application/agent-driver.ts");
     const { sqlAgentSessionStore: sessions } = await import("../infrastructure/agent-session-store.ts");
     const { getSql } = await import("@/lib/db");
@@ -265,6 +266,12 @@ export const postResumeAgentRun = post
         const run = await loadAgentRun(runId);
         const session = await sessions.load(runId);
         if (!run || !session || !(run.state === "PAUSED" || (run.state === "BLOCKED" && run.blockedReason !== "SKILL_CONFLICT"))) return;
+        const changed = await workbench.handBack(runId, actorId);
+        if (changed.length) {
+          // New content makes the reviews of the old one void, also before the agent hands in.
+          await workspaceManager.capture(runId);
+          await mailbox.send({ senderId: actorId, recipientId: run.agentId, agentRunId: runId, type: "MESSAGE", priority: "HIGH", content: `While you were stopped, a person worked in your worktree and changed:\n${changed.slice(0, 100).map((c) => `- ${c.path} (${c.change})`).join("\n")}${changed.length > 100 ? `\nand ${changed.length - 100} more; see git_status` : ""}\nRead these files again before you build on them. The changes are meant: keep them unless they contradict your objective, and then say so instead of undoing them.` });
+        }
         // A pause that was asked for and not applied yet is overtaken by this.
         await sql`update runtime_control_requests set status = 'SUPERSEDED', applied_at = now() where run_id = ${runId} and status = 'PENDING' and type <> 'CANCEL'`;
         await sessions.save(runId, { rejectedCompletions: 0, limits: { ...session.limits, ...data.limits } });
@@ -276,7 +283,13 @@ export const postResumeAgentRun = post
       return free && resumed;
     };
     const resumed = await resume(data.runId);
-    if (resumed) for (const run of await missionRuns(data.runId)) if (run.id !== data.runId && run.state === "PAUSED") await resume(run.id);
+    if (resumed)
+      for (const run of await missionRuns(data.runId)) {
+        if (run.id === data.runId) continue;
+        // A pause that has not taken effect yet would stop it after this.
+        await sql`update runtime_control_requests set status = 'SUPERSEDED', applied_at = now() where run_id = ${run.id} and status = 'PENDING' and type <> 'CANCEL'`;
+        if ((await loadAgentRun(run.id))?.state === "PAUSED") await resume(run.id);
+      }
     return { resumed, state: (await loadAgentRun(data.runId))?.state ?? null };
   });
 
@@ -297,7 +310,7 @@ export const getRunWork = get.validator(byId).handler(async ({ data, context }) 
   const session = await sessions.load(data.id);
   if (!session) return null;
   const { agentDriver } = await import("../application/agent-driver.ts");
-  const { loadTasks } = await import("../infrastructure/mission-store.ts");
+  const { tasksBelow } = await import("../infrastructure/mission-store.ts");
   const { loadPatch, loadReviews } = await import("../infrastructure/workspace-manager.ts");
   const { getSql } = await import("@/lib/db");
   const sql = await getSql();
@@ -306,14 +319,13 @@ export const getRunWork = get.validator(byId).handler(async ({ data, context }) 
     sessions.usage(data.id),
     sessions.missionUsage(session.missionRunId),
     sessions.load(session.missionRunId),
-    loadTasks(data.id),
+    tasksBelow(data.id),
     sql`select id from patch_artifacts where agent_run_id = ${data.id} order by created_at desc limit 20`,
     sql`select model, outcome, count(*) as calls, sum(cost_micro_usd) as cost from model_calls where run_id = ${data.id} group by model, outcome order by model, outcome`,
     sql`select m.id, m.sender_id, coalesce(g.name, a.name) as sender, m.type, m.content, m.created_at from runtime_messages m
       left join agents g on g.id = m.sender_id left join actors a on a.id = m.sender_id
       where m.id like ${`rmsg_texec_${data.id.replace(/^arun_/, "").replace(/[_%]/g, (c) => `\\${c}`)}\\_%`} order by m.created_at`,
   ]);
-  const runStates = await sql`select t.id, r.state, r.current_action from mission_tasks t join agent_runs r on r.id = t.run_id where t.coordinator_run_id = ${data.id}`;
   const agents = new Map((await org.listAgents([session.companyId])).map((a) => [a.id, a.name]));
   return {
     session: { ...session, missionLimits: missionSession?.missionLimits ?? session.missionLimits },
@@ -322,10 +334,7 @@ export const getRunWork = get.validator(byId).handler(async ({ data, context }) 
     usage,
     missionUsage,
     models: models.map((m) => ({ model: String(m.model), outcome: String(m.outcome), calls: Number(m.calls), costMicroUsd: Number(m.cost) })),
-    tasks: tasks.map((t) => {
-      const run = runStates.find((r) => r.id === t.id);
-      return { ...t, agent: agents.get(t.agentId) ?? t.agentId, runState: run ? String(run.state) : null, action: run ? String(run.current_action ?? "") : null };
-    }),
+    tasks: tasks.map((t) => ({ ...t, agent: agents.get(t.agentId) ?? t.agentId })),
     patches: await Promise.all(patches.map(async (p) => ({ ...(await loadPatch(String(p.id)))!, reviews: await loadReviews(String(p.id)) }))),
     sent: mail.map((m) => ({ id: String(m.id), type: String(m.type), content: String(m.content) })),
   };
@@ -429,7 +438,7 @@ export const getRepositories = get.validator(inCompany).handler(async ({ data, c
   const { getSql } = await import("@/lib/db");
   const { listRepositoryToolCommands } = await import("../infrastructure/developer-tool-store.ts");
   const sql = await getSql();
-  const rows = await sql`select r.id, r.name, r.runtime_workspace_id, p.company_id, m.remote, m.base_branch, m.allow_merge from repositories r join projects p on p.id = r.project_id left join repository_remotes m on m.repository_id = r.id where p.company_id = any(${await companyScope(context.caller, data.companyId)}) order by r.name`;
+  const rows = await sql`select r.id, r.name, r.runtime_workspace_id, r.agent_terminals, r.installs, r.install_scripts, p.company_id, m.remote, m.base_branch, m.allow_merge from repositories r join projects p on p.id = r.project_id left join repository_remotes m on m.repository_id = r.id where p.company_id = any(${await companyScope(context.caller, data.companyId)}) order by r.name`;
   return Promise.all(
     rows.map(async (r) => ({
       id: String(r.id),
@@ -437,6 +446,7 @@ export const getRepositories = get.validator(inCompany).handler(async ({ data, c
       name: String(r.name),
       workspaceId: r.runtime_workspace_id == null ? null : String(r.runtime_workspace_id),
       publishing: r.remote == null ? null : { remote: String(r.remote), baseBranch: String(r.base_branch), allowMerge: Boolean(r.allow_merge) },
+      rules: { agentTerminals: Boolean(r.agent_terminals), installs: Boolean(r.installs), installScripts: Boolean(r.install_scripts) },
       commands: (await listRepositoryToolCommands(String(r.id))).map((c) => ({ toolId: c.toolId, command: [c.program, ...c.args].join(" "), services: [...(c.services ?? [])], enabled: c.enabled !== false })),
     })),
   );
@@ -474,7 +484,7 @@ export const postRepositoryRemote = post
 /** What `lint.run`, `test.run` and `build.run` start in this repository. No
  *  agent can change it. */
 export const postRepositoryCommand = post
-  .validator(z.object({ repositoryId: id, toolId: z.enum(["lint.run", "test.run", "build.run"]), program: z.string().min(1).max(500), args: z.array(z.string().max(2_000)).max(100), selectors: z.record(z.string().max(100), z.array(z.string().max(2_000)).max(50)).optional(), services: z.array(z.enum(["postgres"])).max(1).optional(), enabled: z.boolean().optional() }))
+  .validator(z.object({ repositoryId: id, toolId: z.enum(["lint.run", "test.run", "build.run"]), program: z.string().min(1).max(500), args: z.array(z.string().max(2_000)).max(100), selectors: z.record(z.string().max(100), z.array(z.string().max(2_000)).max(50)).optional(), services: checkServices.optional(), enabled: z.boolean().optional() }))
   .handler(async ({ data, context }) => {
     const { actorId, companyId } = await requireAccess(context.caller, "repository", data.repositoryId, "govern");
     const { setRepositoryToolCommand } = await import("../infrastructure/developer-tool-store.ts");
@@ -482,6 +492,184 @@ export const postRepositoryCommand = post
     await org.audit(companyId, actorId, "repository.command_set", "repository", data.repositoryId, `${data.toolId}: ${[data.program, ...data.args].join(" ").slice(0, 300)}`);
     return { ok: true };
   });
+
+/** What agents and people may do in this repository beyond its checks. */
+export const postRepositoryRules = post
+  .validator(z.object({ repositoryId: id, agentTerminals: z.boolean(), installs: z.boolean(), installScripts: z.boolean() }))
+  .handler(async ({ data, context }) => {
+    const { actorId, companyId } = await requireAccess(context.caller, "repository", data.repositoryId, "govern");
+    const { getSql } = await import("@/lib/db");
+    await (await getSql())`update repositories set agent_terminals = ${data.agentTerminals}, installs = ${data.installs}, install_scripts = ${data.installs && data.installScripts} where id = ${data.repositoryId}`;
+    await org.audit(companyId, actorId, "repository.rules_set", "repository", data.repositoryId, `Terminals for agents: ${data.agentTerminals ? "on" : "off"}. Installing packages: ${data.installs ? "on" : "off"}. Their install scripts: ${data.installs && data.installScripts ? "on" : "off"}.`);
+    return { ok: true };
+  });
+
+/* --- Studio: a run's worktree, for people -------------------------------- */
+
+const PARKED = ["PAUSED", "BLOCKED"];
+const filePath = z.string().min(1).max(1_000);
+const size = { cols: z.number().int().min(2).max(500), rows: z.number().int().min(2).max(300) };
+
+/** Lets a person work in the worktree of a stopped run. Only who holds the run's
+ *  lease may, so that neither its agent nor another person is at it. */
+async function byHand<T>(caller: Caller, runId: string, work: (actorId: string) => Promise<T>): Promise<T> {
+  const { actorId } = await requireAccess(caller, "run", runId, "operate");
+  const { loadAgentRun, workbench } = await import("../application/composition-root.ts");
+  const { agentDriver } = await import("../application/agent-driver.ts");
+  let done: { value: T } | undefined;
+  for (const until = Date.now() + 5_000; ; await new Promise((r) => setTimeout(r, 100))) {
+    await agentDriver().withLease(runId, async () => {
+      if (!PARKED.includes((await loadAgentRun(runId))!.state)) return;
+      await workbench.begin(runId, actorId);
+      done = { value: await work(actorId) };
+    });
+    if (done) break;
+    const { state } = (await loadAgentRun(runId))!;
+    if (!PARKED.includes(state)) throw new Error(`The run is ${state}. Take it over before you change its files.`);
+    if (Date.now() > until) throw new Error("Somebody else is at work here at this moment. Try again.");
+  }
+  return done.value;
+}
+
+export const getStudio = get.validator(byId).handler(async ({ data, context }) => {
+  const { role, companyId, actorId } = await requireAccess(context.caller, "run", data.id, "read");
+  const { loadAgentRun, workbench, executionRuntime } = await import("../application/composition-root.ts");
+  const { SqlCodingWorkspaceStore, listRepositoryToolCommands } = await import("../infrastructure/developer-tool-store.ts");
+  const run = (await loadAgentRun(data.id))!;
+  const workspace = await new SqlCodingWorkspaceStore().loadWorkspaceForRun(data.id);
+  const there = workspace ? ["READY", "ACTIVE", "REVIEWING"].includes(workspace.state) : false;
+  const names = new Map((await org.listActors([companyId])).map((a) => [a.id, a.name]));
+  const status = there
+    ? await executionRuntime.execute({ executionId: `bench_${crypto.randomUUID()}`, kind: "git.status", workspaceId: "companyos-worktrees", payload: { worktreeId: workspace!.id }, timeoutMs: 30_000 })
+    : null;
+  const output = status?.output as unknown as import("../ports/execution-runtime.ts").GitStatusOutput | undefined;
+  return {
+    state: run.state,
+    agentId: run.agentId,
+    workspace: workspace ? { id: workspace.id, state: workspace.state, baseCommit: workspace.baseCommit, there } : null,
+    // Why the files cannot be shown, when they should be there.
+    problem: there && !output ? (status?.error?.message ?? "The worker does not answer.") : null,
+    editable: there && PARKED.includes(run.state) && roleCan(role, "operate"),
+    changed: (output?.files ?? []).map((f) => ({ path: f.path, state: (f.unstaged ?? f.staged)! })),
+    checks: workspace ? (await listRepositoryToolCommands(workspace.repositoryId)).filter((c) => c.enabled).map((c) => ({ toolId: c.toolId, selectors: Object.keys(c.selectors ?? {}), services: (c.services ?? []).map((s) => (typeof s === "string" ? s : s.name)) })) : [],
+    rules: workspace ? await workbench.rules(workspace.repositoryId) : null,
+    terminals: (await workbench.terminals(data.id)).map((t) => ({ ...t, by: names.get(t.openedBy) ?? t.openedBy, mine: t.openedBy === actorId })),
+    interventions: (await workbench.interventions(data.id)).map((i) => ({ ...i, by: names.get(i.actorId) ?? i.actorId })),
+  };
+});
+
+/** Questions about the code as it is in this run's worktree now. */
+export const getStudioAnswer = get
+  .validator(
+    z.object({
+      id,
+      ask: z.union([
+        z.object({ op: z.literal("files") }).strict(),
+        z.object({ op: z.literal("read"), path: filePath, whole: z.literal(true) }).strict(),
+        z.object({ op: z.literal("search"), text: z.string().min(3).max(500), limit: z.number().int().min(1).max(200).optional() }).strict(),
+        z.object({ op: z.literal("symbols"), name: z.string().min(1).max(200), limit: z.number().int().min(1).max(200).optional() }).strict(),
+        z.object({ op: z.literal("outline"), path: filePath }).strict(),
+        z.object({ op: z.literal("diagnostics"), paths: z.array(filePath).min(1).max(20) }).strict(),
+        z.object({ op: z.enum(["references", "implementations", "hover", "callers"]), name: z.string().min(1).max(200), path: filePath.optional(), line: z.number().int().min(1).optional() }).strict(),
+      ]),
+    }),
+  )
+  .handler(async ({ data, context }) => {
+    await requireAccess(context.caller, "run", data.id, "read");
+    const { workbench } = await import("../application/composition-root.ts");
+    return JSON.stringify(await workbench.run(data.id, "code.query", data.ask));
+  });
+
+/** One file as it was at the commit the worktree began from, and as it is now. */
+export const getStudioComparison = get.validator(z.object({ id, path: filePath })).handler(async ({ data, context }) => {
+  await requireAccess(context.caller, "run", data.id, "read");
+  const { workbench } = await import("../application/composition-root.ts");
+  const { textBefore } = await import("../application/patch-changes.ts");
+  const diff = await workbench.run<import("../ports/execution-runtime.ts").GitDiffOutput>(data.id, "git.diff", { includePatch: true });
+  const now = await workbench.run<{ found: boolean; text?: string }>(data.id, "code.query", { op: "read", path: data.path, whole: true });
+  if (diff.files.some((f) => f.path === data.path && f.contentExcluded)) throw new Error("The content of this file is withheld, because its name says that it holds secrets.");
+  return { before: textBefore(diff.patch ?? "", data.path, now.text ?? ""), now: now.found ? now.text! : null };
+});
+
+const fileHash = z.string().regex(/^[0-9a-f]{64}$/);
+const fileText = z.string().max(1024 * 1024);
+export const postStudioEdit = post
+  .validator(z.object({ id, edits: z.array(z.union([z.object({ path: filePath, create: fileText }).strict(), z.object({ path: filePath, expectHash: fileHash, text: fileText }).strict(), z.object({ path: filePath, expectHash: fileHash, delete: z.literal(true) }).strict()])).min(1).max(100) }))
+  .handler(async ({ data, context }) => {
+    const { workbench } = await import("../application/composition-root.ts");
+    return byHand(context.caller, data.id, (actorId) => workbench.edit(data.id, actorId, data.edits));
+  });
+
+export const postStudioRename = post
+  .validator(z.object({ id, name: z.string().min(1).max(200), path: filePath, line: z.number().int().min(1), newName: z.string().min(1).max(200), acceptUnresolved: z.boolean().optional() }))
+  .handler(async ({ data: { id: runId, ...input }, context }) => {
+    const { toolRegistry } = await import("../application/composition-root.ts");
+    return byHand(context.caller, runId, async (actorId) => {
+      const result = await toolRegistry.getAdapter("code.rename")!.execute({ runId, agentId: actorId, taskId: null, toolExecutionId: `hand_${crypto.randomUUID()}`, authorizePath: () => null }, input);
+      await (await import("../infrastructure/store.ts")).audit(actorId, "workspace.renamed", "agent_run", runId, `${input.name} to ${input.newName}: ${result.status}.`);
+      return { ok: result.status === "succeeded", text: String(result.output ?? result.error?.message ?? "") };
+    });
+  });
+
+/** Runs one of the repository's checks for a person, as an agent would. */
+export const postStudioCheck = post
+  .validator(z.object({ id, toolId: z.enum(["lint.run", "test.run", "build.run"]), selector: z.string().max(64).optional() }))
+  .handler(async ({ data, context }) => {
+    const { toolRegistry, workbench } = await import("../application/composition-root.ts");
+    const actorId = await byHand(context.caller, data.id, async (actor) => actor);
+    return workbench.checked(data.id, async () => {
+      const result = await toolRegistry.getAdapter(data.toolId)!.execute({ runId: data.id, agentId: actorId, taskId: null, toolExecutionId: `hand_${crypto.randomUUID()}` }, data.selector ? { selector: data.selector } : {});
+      return { ok: result.status === "succeeded", error: result.error?.message ?? null, report: JSON.stringify(result.output ?? null) };
+    });
+  });
+
+export const getStudioDependencies = get.validator(byId).handler(async ({ data, context }) => {
+  await requireAccess(context.caller, "run", data.id, "read");
+  const { workbench } = await import("../application/composition-root.ts");
+  return JSON.stringify(await workbench.dependencies(data.id));
+});
+
+export const postStudioInstall = post
+  .validator(z.object({ id, ecosystem: z.enum(["npm", "pnpm", "python", "cargo", "go"]), updateLockFile: z.boolean().optional() }))
+  .handler(async ({ data, context }) => {
+    const { workbench } = await import("../application/composition-root.ts");
+    const actorId = await byHand(context.caller, data.id, async (actor) => actor);
+    return workbench.checked(data.id, () => workbench.prepare(data.id, actorId, data));
+  });
+
+export const postTerminal = post.validator(z.object({ runId: id, ...size })).handler(async ({ data, context }) => {
+  const { workbench } = await import("../application/composition-root.ts");
+  return { id: await byHand(context.caller, data.runId, (actorId) => workbench.openTerminal({ ...data, actorId, byAgent: false })) };
+});
+
+/** Everyone who may see the run may watch its terminals. */
+export const getTerminalOutput = get
+  .validator(z.object({ id, from: z.number().int().min(0), waitMs: z.number().int().min(0).max(25_000).optional() }))
+  .handler(async ({ data, context }) => {
+    await requireAccess(context.caller, "terminal", data.id, "read");
+    const { workbench } = await import("../application/composition-root.ts");
+    const part = await workbench.output(data.id, data.from, data.waitMs ?? 0);
+    return { from: part.from, to: part.from + part.data.length, data: Buffer.from(part.data).toString("base64"), closed: part.closed, outcome: part.closed ? ((await workbench.terminal(data.id))?.outcome ?? null) : null };
+  });
+
+/** Only who opened a terminal types in it, and only while the run is stopped. */
+export const postTerminalInput = post
+  .validator(z.object({ id, text: z.string().max(32_000).optional(), size: z.object(size).optional() }))
+  .handler(async ({ data, context }) => {
+    const { actorId } = await requireAccess(context.caller, "terminal", data.id, "operate");
+    const { loadAgentRun, workbench } = await import("../application/composition-root.ts");
+    const terminal = (await workbench.terminal(data.id))!;
+    if (terminal.byAgent || terminal.openedBy !== actorId) throw new AccessError(403);
+    if (!PARKED.includes((await loadAgentRun(terminal.runId))!.state)) throw new Error("The agent has the worktree again.");
+    return { accepted: await workbench.type(data.id, { ...(data.text ? { data: Buffer.from(data.text, "utf8") } : {}), ...(data.size ? { size: data.size } : {}) }) };
+  });
+
+export const postTerminalClose = post.validator(byId).handler(async ({ data, context }) => {
+  await requireAccess(context.caller, "terminal", data.id, "operate");
+  const { workbench } = await import("../application/composition-root.ts");
+  await workbench.closeTerminal(data.id);
+  return { ok: true };
+});
 
 /* --- Runtime approvals --------------------------------------------------- */
 

@@ -220,7 +220,7 @@ export function createDeveloperToolAdapter(
       // is frequently the ONLY evidence, so it takes the measured path too and
       // `classifyProcessOutcome` decides what the signal means.
       const signalled = outcome.error?.code === "INTERNAL" && outcome.error.message.includes("PROCESS_SIGNALLED") && outcome.output !== undefined;
-      const measured = outcome.status === "SUCCEEDED" || outcome.error?.code === "PROCESS_EXIT_NONZERO" || signalled;
+      const measured = outcome.status === "SUCCEEDED" || outcome.error?.code === "PROCESS_EXIT_NONZERO" || signalled || (outcome.status === "TIMED_OUT" && outcome.output !== undefined);
       if (measured) {
         // `disposition` (Slice 10/11) distinguishes a fresh run from a durable
         // REPLAY of an already-recorded result. Both are legitimate; the
@@ -276,7 +276,7 @@ export function createDeveloperToolAdapter(
         // failure of the AgentRun (§23) — `ToolExecutionRuntime` has never
         // failed a run because a tool failed, and this slice does not change
         // that. The agent receives the evidence and may replan.
-        return failure(result.failureCode ?? definition.nonZeroExitFailureCode, summarize(result), result);
+        return failure(result.failureCode ?? definition.nonZeroExitFailureCode, outcome.status === "TIMED_OUT" ? `${toolId}: ${outcome.error?.message ?? "it took too long"}` : summarize(result), result);
       }
 
       if (outcome.status === "TIMED_OUT") {

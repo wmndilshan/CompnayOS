@@ -340,7 +340,7 @@ describe("Slice 12 — capability registry over real gRPC", () => {
     );
     assert.deepEqual(
       effectful.slice().sort(),
-      ["code.edit", "git.branch.create", "git.worktree.create", "git.worktree.remove", "process.exec"],
+      ["code.edit", "environment.prepare", "git.branch.create", "git.worktree.create", "git.worktree.remove", "process.exec"],
       "the production effectful surface must be exactly the reviewed list",
     );
   });

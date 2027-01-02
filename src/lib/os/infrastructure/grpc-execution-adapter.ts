@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve as resolvePath } from "node:path";
 import * as grpc from "@grpc/grpc-js";
@@ -11,6 +12,7 @@ import type {
   ExecutionRuntimePort,
   ExecutionStatus,
   MachineResources,
+  TerminalInput,
 } from "../ports/execution-runtime.ts";
 import type { DispositionedResult, ExecutionDisposition } from "./execution-record.ts";
 import type { Json } from "../domain/types.ts";
@@ -35,8 +37,12 @@ const DEADLINE_SLACK_MS = 5_000;
 /** How long the worker lets heavy work wait for room before the time limit of
  *  the work itself begins (`LONGEST_WAIT` in runtime-rs/src/execution.rs). */
 const QUEUE_MS = 600_000;
+/** What may wait there: programs, and the first look at a repository. */
+const WAITS = new Set(["process.exec", "environment.prepare", "code.query"]);
 
-const PROTO_PATH = resolvePath(dirname(fileURLToPath(import.meta.url)), "../../../../runtime-rs/proto/execution.proto");
+const HERE = dirname(fileURLToPath(import.meta.url));
+/** A build has a copy beside this module (scripts/copy-pglite-assets.mjs). */
+const PROTO_PATH = [resolvePath(HERE, "execution.proto"), resolvePath(HERE, "../../../../runtime-rs/proto/execution.proto")].find((path, i) => i === 1 || existsSync(path))!;
 
 /* --- proto wire shapes (mirrors execution.proto exactly) --------------- */
 
@@ -69,6 +75,7 @@ interface ExecutionRuntimeClient extends grpc.Client {
   Execute(req: Record<string, unknown>, options: grpc.CallOptions, cb: grpc.requestCallback<WireExecuteResponse>): void;
   Cancel(req: Record<string, unknown>, options: grpc.CallOptions, cb: grpc.requestCallback<{ cancelled: boolean }>): void;
   Health(req: Record<string, unknown>, options: grpc.CallOptions, cb: grpc.requestCallback<WireHealthResponse>): void;
+  Input(req: Record<string, unknown>, options: grpc.CallOptions, cb: grpc.requestCallback<{ accepted: boolean }>): void;
   Watch(req: Record<string, unknown>, options: grpc.CallOptions): grpc.ClientReadableStream<{ source: string; data: Uint8Array; droppedBytes: string }>;
 }
 
@@ -164,8 +171,8 @@ export class GrpcRustExecutionAdapter implements ExecutionRuntimePort {
     }
 
     const timeoutMs = request.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    const patienceMs = timeoutMs + DEADLINE_SLACK_MS + (request.kind === "process.exec" ? QUEUE_MS : 0);
-    const watch = request.onOutput ? this.watch(request.executionId, request.onOutput, patienceMs) : null;
+    const patienceMs = timeoutMs + DEADLINE_SLACK_MS + (WAITS.has(request.kind) ? QUEUE_MS : 0);
+    const watch = request.onOutput ? this.follow(request.executionId, request.onOutput, patienceMs) : null;
     let ran = false;
     try {
       const wire = await this.call<WireExecuteResponse>(
@@ -223,9 +230,18 @@ export class GrpcRustExecutionAdapter implements ExecutionRuntimePort {
     }
   }
 
+  async input(executionId: string, input: TerminalInput): Promise<boolean> {
+    const wire = await this.call<{ accepted: boolean }>("Input", { protocolVersion: EXECUTION_PROTOCOL_VERSION, executionId, data: input.data ?? new Uint8Array(), cols: input.size?.cols ?? 0, rows: input.size?.rows ?? 0 }, 5_000);
+    return wire.accepted;
+  }
+
+  async watch(executionId: string, onOutput: NonNullable<ExecutionRequest["onOutput"]>, timeoutMs: number): Promise<void> {
+    await this.follow(executionId, onOutput, timeoutMs).ended;
+  }
+
   /** Live output beside Execute. Its failure is never the execution's failure,
    *  and a worker without this RPC simply sends nothing. */
-  private watch(executionId: string, onOutput: NonNullable<ExecutionRequest["onOutput"]>, deadlineMs: number) {
+  private follow(executionId: string, onOutput: NonNullable<ExecutionRequest["onOutput"]>, deadlineMs: number) {
     const stream = this.getClient().Watch(
       { protocolVersion: EXECUTION_PROTOCOL_VERSION, executionId },
       { deadline: new Date(Date.now() + deadlineMs) },
@@ -238,6 +254,7 @@ export class GrpcRustExecutionAdapter implements ExecutionRuntimePort {
       onOutput({ stream: chunk.source === "OUTPUT_SOURCE_STDERR" ? "stderr" : "stdout", data: chunk.data, droppedBytes: Number(chunk.droppedBytes) }),
     );
     return {
+      ended,
       stop: async (graceMs: number) => {
         const timer = setTimeout(() => stream.cancel(), graceMs);
         await ended;
@@ -303,7 +320,7 @@ export class GrpcRustExecutionAdapter implements ExecutionRuntimePort {
     return null;
   }
 
-  private call<T>(method: "Execute" | "Cancel" | "Health", payload: Record<string, unknown>, deadlineMs: number): Promise<T> {
+  private call<T>(method: "Execute" | "Cancel" | "Health" | "Input", payload: Record<string, unknown>, deadlineMs: number): Promise<T> {
     return new Promise<T>((resolvePromise, rejectPromise) => {
       const options: grpc.CallOptions = { deadline: new Date(Date.now() + deadlineMs) };
       this.getClient()[method](payload, options, (err: grpc.ServiceError | null, response?: unknown) => {

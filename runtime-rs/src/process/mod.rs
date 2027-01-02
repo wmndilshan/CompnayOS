@@ -39,6 +39,8 @@
 pub mod output;
 pub mod policy;
 pub mod supervisor;
+#[cfg(target_os = "linux")]
+pub mod terminal;
 
 /// Fixtures shared by the process test modules. `#[cfg(test)]`, so none of this
 /// exists in a shipped binary — and the fixture alias it registers therefore

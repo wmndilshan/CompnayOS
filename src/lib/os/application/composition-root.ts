@@ -28,6 +28,8 @@ import { missionDeps } from "../infrastructure/mission-store.ts";
 import { loadPatchBody, WorkspaceManager } from "../infrastructure/workspace-manager.ts";
 import { sqlAgentSessionStore } from "../infrastructure/agent-session-store.ts";
 import { createDeveloperToolRegistry } from "./developer-tool-runtime.ts";
+import { createWorkbenchToolRegistry } from "./workbench-tools.ts";
+import { Workbench } from "../infrastructure/workbench.ts";
 import { SqlCodingWorkspaceStore, SqlRepositoryToolConfigStore } from "../infrastructure/developer-tool-store.ts";
 import { CheckpointProcessor } from "./checkpoints.ts";
 import { Mailbox } from "./mailbox.ts";
@@ -62,14 +64,17 @@ export const healthRuntime = new HealthRuntime(pgliteHealthStore);
  *  in the control plane either way (§2/§8). */
 export const executionRuntimeMode = resolveExecutionRuntimeMode();
 const worker = createExecutionRuntime();
+const WAITING_KINDS = new Set(["process.exec", "environment.prepare", "code.query"]);
 /** Programs say whose work they are, so that the worker can let companies take
  *  turns and put urgent missions first. */
 export const executionRuntime: ExecutionRuntimePort = {
   id: worker.id,
   health: worker.health && (() => worker.health!()),
   cancel: worker.cancel && ((executionId) => worker.cancel!(executionId)),
+  input: worker.input && ((executionId, input) => worker.input!(executionId, input)),
+  watch: worker.watch && ((...args) => worker.watch!(...args)),
   async execute(request) {
-    const session = request.kind === "process.exec" && request.metadata?.agentRunId ? await sqlAgentSessionStore.load(request.metadata.agentRunId) : null;
+    const session = WAITING_KINDS.has(request.kind) && request.metadata?.agentRunId ? await sqlAgentSessionStore.load(request.metadata.agentRunId) : null;
     return worker.execute(session ? { ...request, metadata: { ...request.metadata, priority: session.priority, owner: session.companyId } } : request);
   },
 };
@@ -80,13 +85,15 @@ const editTools = createEditToolRegistry({ execution: executionRuntime, workspac
 /** lint/test/build run repository programs. Each still needs a command that an
  *  operator stored for the repository, and a worker whose sandbox is complete:
  *  without the unit in docs/sandbox-security.md §13b it refuses every one. */
-const developerTools = createDeveloperToolRegistry({
+export const developerTools = createDeveloperToolRegistry({
   execution: executionRuntime,
   workspaces,
   config: new SqlRepositoryToolConfigStore(),
   audit: pgliteToolExecutionStore,
 });
 export const workspaceManager = new WorkspaceManager(executionRuntime);
+export const workbench = new Workbench(executionRuntime);
+const workbenchTools = createWorkbenchToolRegistry(workbench);
 const orgTools = createOrgToolRegistry({
   ...missionDeps,
   mailbox,
@@ -97,7 +104,7 @@ const orgTools = createOrgToolRegistry({
   applyPatch: async (runId, sha256) => workspaceManager.applyToRun(runId, await loadPatchBody(sha256)),
 });
 export const toolRegistry = {
-  getAdapter: (toolId: string) => codeTools.getAdapter(toolId) ?? editTools.getAdapter(toolId) ?? developerTools.getAdapter(toolId) ?? orgTools.getAdapter(toolId),
+  getAdapter: (toolId: string) => codeTools.getAdapter(toolId) ?? editTools.getAdapter(toolId) ?? developerTools.getAdapter(toolId) ?? orgTools.getAdapter(toolId) ?? workbenchTools.getAdapter(toolId),
 };
 export const toolExecutionRuntime = new ToolExecutionRuntime(
   pgliteToolExecutionStore,

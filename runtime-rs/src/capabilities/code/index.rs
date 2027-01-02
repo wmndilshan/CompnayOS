@@ -189,6 +189,7 @@ impl CodeIndex {
     }
 
     fn prepare(path: &Path, model: i32) -> Result<Connection> {
+        crate::store::only_for_us(path).map_err(|e| e.to_string())?;
         let connection = Connection::open(path).map_err(sql)?;
         connection
             .busy_timeout(Duration::from_secs(10))

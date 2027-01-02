@@ -367,6 +367,7 @@ impl GitRunner {
             sandbox_profile: Some(SandboxProfile::ReadOnlyAnalysis.as_str().to_string()),
             stdin: None,
             services: Vec::new(),
+            terminal: None,
         };
 
         let approved = self.policy.approve(&spec, &root)?;

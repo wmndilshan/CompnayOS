@@ -5,7 +5,7 @@ import type { RiskLevel } from "../domain/types.ts";
 import { analyzeOutput, describeReport } from "./diagnostics.ts";
 import { WORKTREE_ROOT_WORKSPACE_ID } from "./coding-workspace.ts";
 import type { CodingWorkspace } from "./coding-workspace.ts";
-import type { ProcessExecPayload, ProcessExecOutput } from "../ports/execution-runtime.ts";
+import type { ExecutionService, ProcessExecPayload, ProcessExecOutput } from "../ports/execution-runtime.ts";
 
 /* ---------------------------------------------------------------------------
  * Governed developer tools (Phase D Slice 16).
@@ -58,7 +58,7 @@ export function isDeveloperToolId(value: string): value is DeveloperToolId {
  *  the Rust source — so a profile added or removed on one side cannot silently
  *  drift from the other. A name here that Rust does not know is a typed
  *  refusal at the worker, never a fallback to a default. */
-export const SANDBOX_PROFILES = ["READ_ONLY_ANALYSIS", "TEST", "SCRIPT"] as const;
+export const SANDBOX_PROFILES = ["READ_ONLY_ANALYSIS", "TEST", "SCRIPT", "TERMINAL"] as const;
 export type SandboxProfileName = (typeof SANDBOX_PROFILES)[number];
 
 /* --- the repository tool configuration source (§9/§10/§51/§52) ----------- */
@@ -113,8 +113,24 @@ export interface RepositoryToolCommand {
   enabled: boolean;
 }
 
-export const CHECK_SERVICES = ["postgres"] as const;
-export type CheckService = (typeof CHECK_SERVICES)[number];
+/** What an operator may write. The worker decides what it can really start. */
+export const checkServices = z
+  .array(
+    z.union([
+      z.enum(["postgres", "redis"]),
+      z
+        .object({
+          name: z.string().regex(/^[a-z][a-z0-9_]{0,30}$/, "A service is named in lower-case letters, digits and underscores."),
+          program: z.string().min(1).max(500),
+          args: z.array(z.string().max(2_000)).max(100).optional(),
+          port: z.number().int().min(1024).max(65_535).optional(),
+          environment: z.record(z.string().max(100), z.string().max(4_000)).optional(),
+        })
+        .strict(),
+    ]),
+  )
+  .max(8);
+export type CheckService = ExecutionService;
 
 /** Where configuration comes from. A port, so the durable store (Postgres via
  *  `org-store`) and an in-memory test double implement the identical contract

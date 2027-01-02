@@ -77,6 +77,8 @@ pub struct PreparedSandbox {
     uid: u32,
     gid: u32,
     isolate_network: bool,
+    /// Where the sandbox hands out its proxy socket. See [`super::gate`].
+    gate: Option<std::os::fd::OwnedFd>,
     /// NUL-terminated source and target, for the same reason.
     read_only_mounts: Vec<(Vec<u8>, Vec<u8>)>,
     /// The limits this sandbox was built to enforce, kept so they can be
@@ -190,6 +192,15 @@ impl PreparedSandbox {
         }
     }
 
+    /// Whether it stands still because it was made to.
+    pub fn is_held(&self) -> bool {
+        self.cpu.as_ref().is_some_and(CpuLimit::is_held)
+    }
+
+    pub fn has_gate(&self) -> bool {
+        self.gate.is_some()
+    }
+
     /// The most memory it has held, and the processor time it has used so far.
     pub fn used(&self) -> (u64, f64) {
         self.cgroup.as_ref().map_or((0, 0.0), |c| c.used())
@@ -201,6 +212,11 @@ impl PreparedSandbox {
         }
     }
 
+    /// Gives the program a proxy that `end` of a [`super::gate`] answers for.
+    pub fn open_gate(&mut self, end: std::os::fd::OwnedFd) {
+        self.gate = Some(end);
+    }
+
     /// Installs this sandbox into `command`'s future child.
     ///
     /// After this call the command CANNOT spawn an unconfined process: if any
@@ -208,11 +224,22 @@ impl PreparedSandbox {
     /// and the child `_exit`s without ever reaching `exec`. There is no branch
     /// in the hook that continues on failure.
     pub fn install(&self, command: &mut Command) {
+        self.install_with(command, false);
+    }
+
+    /// The same for a program whose stdin is its terminal.
+    pub fn install_on_terminal(&self, command: &mut Command) {
+        self.install_with(command, true);
+    }
+
+    fn install_with(&self, command: &mut Command, terminal: bool) {
         let ruleset_fd = self.ruleset.raw_fd();
         let cgroup_procs = self.cgroup_procs.clone();
         let uid = self.uid;
         let gid = self.gid;
         let isolate_network = self.isolate_network;
+        // Stays open until after the start: this value outlives it.
+        let gate = self.gate.as_ref().map(std::os::fd::AsRawFd::as_raw_fd);
         let mounts = self.read_only_mounts.clone();
         let file_max = self.file_max_bytes;
 
@@ -253,6 +280,14 @@ impl PreparedSandbox {
                     network::enter_isolated_namespaces(uid, gid, &mounts)
                         .map_err(io::Error::from_raw_os_error)?;
                     pidns::continue_in_new_pid_namespace().map_err(io::Error::from_raw_os_error)?;
+                }
+                if let Some(to_worker) = gate {
+                    super::gate::listen_inside(to_worker).map_err(io::Error::from_raw_os_error)?;
+                }
+                //    A session inside the sandbox, or the terminal would name a
+                //    process group that nobody in there can see.
+                if terminal && (libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) != 0) {
+                    return Err(io::Error::last_os_error());
                 }
                 // 5. Landlock, irreversible, last.
                 landlock::restrict_self(ruleset_fd).map_err(io::Error::from_raw_os_error)?;
@@ -498,6 +533,7 @@ impl SandboxBackend for LinuxSandboxBackend {
             uid: unsafe { libc::getuid() },
             gid: unsafe { libc::getgid() },
             isolate_network: true,
+            gate: None,
             read_only_mounts,
             memory_max_bytes: policy.memory_max_bytes,
             max_processes: policy.max_processes,

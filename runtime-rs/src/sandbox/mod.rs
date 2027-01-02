@@ -38,6 +38,7 @@
 pub mod detect;
 pub mod disk;
 pub mod filesystem;
+pub mod gate;
 
 pub mod calls;
 pub mod cpu;

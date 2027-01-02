@@ -46,6 +46,7 @@
 // Its confined file reads need openat2.
 #[cfg(target_os = "linux")]
 pub mod code;
+pub mod dependencies;
 pub mod git;
 pub mod hash_files;
 pub mod process_exec;

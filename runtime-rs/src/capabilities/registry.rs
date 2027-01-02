@@ -190,15 +190,29 @@ pub fn build(
         .map_err(|(_, e)| e)?;
     let registry = match process_policy {
         Some(policy) => {
-            let postgres = super::service::Postgres::configured().map_err(|reason| {
+            let offer = super::service::Offer::configured().map_err(|reason| {
                 RegistryError::InvalidDescriptor {
                     id: "process.exec".into(),
                     reason,
                 }
             })?;
+            let environments =
+                super::dependencies::Environments::configured().map_err(|reason| {
+                    RegistryError::InvalidDescriptor {
+                        id: "environment.prepare".into(),
+                        reason,
+                    }
+                })?;
             let registry = registry
+                .register(Arc::new(super::dependencies::EnvironmentPrepare::new(
+                    policy.clone(),
+                    environments.clone(),
+                )))
+                .map_err(|(_, e)| e)?
                 .register(Arc::new(
-                    super::process_exec::ProcessExec::new(policy.clone()).with_postgres(postgres),
+                    super::process_exec::ProcessExec::new(policy.clone())
+                        .with_services(offer)
+                        .with_environments(environments),
                 ))
                 .map_err(|(_, e)| e)?;
 
@@ -330,6 +344,8 @@ mod tests {
     /// Git capabilities are read-only and must stay PURE.
     ///
     /// `code.edit` changes files of one agent worktree and nothing else.
+    /// `environment.prepare` adds a folder of installed packages to the worker's own
+    /// store and nothing to a repository.
     /// `git.branch.create` adds one commit and one new `companyos/` branch to a
     /// repository, for a patch a person approved; it cannot move a branch.
     const EFFECTFUL_PRODUCTION_CAPABILITIES: &[&str] = &[
@@ -338,6 +354,7 @@ mod tests {
         "git.worktree.remove",
         "git.branch.create",
         "code.edit",
+        "environment.prepare",
     ];
 
     #[test]

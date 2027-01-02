@@ -48,6 +48,9 @@ pub enum SandboxProfile {
     /// A long-lived compiler that only reads. The worker starts it for itself,
     /// so no process spec can name it.
     LanguageServer,
+    /// A terminal that somebody types into. May do what a check may, with less
+    /// memory, because it stays.
+    Terminal,
 }
 
 impl SandboxProfile {
@@ -58,6 +61,7 @@ impl SandboxProfile {
             SandboxProfile::Test => "TEST",
             SandboxProfile::Script => "SCRIPT",
             SandboxProfile::LanguageServer => "LANGUAGE_SERVER",
+            SandboxProfile::Terminal => "TERMINAL",
         }
     }
 
@@ -81,6 +85,7 @@ impl SandboxProfile {
             SandboxProfile::Test => Some(2 * 1024 * 1024 * 1024),
             // Measured: 400 to 950 MB for repositories of 180 to 1,340 files.
             SandboxProfile::LanguageServer => Some(1536 * 1024 * 1024),
+            SandboxProfile::Terminal => Some(1024 * 1024 * 1024),
         }
     }
 
@@ -96,7 +101,7 @@ impl SandboxProfile {
             // count, each multi-threaded. 512 is generous enough not to break
             // a real parallel build and still four orders of magnitude below
             // an unbounded fork.
-            SandboxProfile::Test => Some(512),
+            SandboxProfile::Test | SandboxProfile::Terminal => Some(512),
             SandboxProfile::LanguageServer => Some(64),
         }
     }
@@ -106,7 +111,7 @@ impl SandboxProfile {
         match self {
             SandboxProfile::ReadOnlyAnalysis | SandboxProfile::Script => Some(256 * 1024 * 1024),
             // Build output of a real project, coverage and test databases.
-            SandboxProfile::Test => Some(4 * 1024 * 1024 * 1024),
+            SandboxProfile::Test | SandboxProfile::Terminal => Some(4 * 1024 * 1024 * 1024),
             SandboxProfile::LanguageServer => Some(256 * 1024 * 1024),
         }
     }
@@ -194,6 +199,7 @@ impl FromStr for SandboxProfile {
             "READ_ONLY_ANALYSIS" => Ok(SandboxProfile::ReadOnlyAnalysis),
             "TEST" => Ok(SandboxProfile::Test),
             "SCRIPT" => Ok(SandboxProfile::Script),
+            "TERMINAL" => Ok(SandboxProfile::Terminal),
             other => Err(UnknownProfile(other.to_string())),
         }
     }
@@ -208,6 +214,7 @@ mod tests {
         SandboxProfile::Test,
         SandboxProfile::Script,
         SandboxProfile::LanguageServer,
+        SandboxProfile::Terminal,
     ];
 
     #[test]

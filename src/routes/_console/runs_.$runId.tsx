@@ -1,4 +1,4 @@
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ContentLayout, Header, SpaceBetween, Container, ColumnLayout, Box, Button, Table, StatusIndicator } from "@cloudscape-design/components";
 import { RunWork } from "@/components/run-work";
@@ -9,6 +9,7 @@ export const Route = createFileRoute("/_console/runs_/$runId")({ component: RunD
 function RunDetailPage() {
   const { runId } = Route.useParams();
   const qc = useQueryClient();
+  const navigate = useNavigate();
   const q = useQuery({ queryKey: ["agent-run", runId], queryFn: () => getAgentRun({ data: { id: runId } }), refetchInterval: 2000 });
 
   const cancel = useMutation({
@@ -36,6 +37,7 @@ function RunDetailPage() {
           description={run?.agentId}
           actions={
             <SpaceBetween direction="horizontal" size="xs">
+              <Button onClick={() => void navigate({ to: "/runs/$runId/studio", params: { runId } })}>Open studio</Button>
               <Button loading={pause.isPending} disabled={terminal} onClick={() => pause.mutate()}>Request pause</Button>
               <Button loading={takeOver.isPending} disabled={terminal} onClick={() => takeOver.mutate()}>Take over</Button>
               <Button loading={cancel.isPending} disabled={terminal} onClick={() => cancel.mutate()}>Request cancel</Button>

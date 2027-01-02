@@ -31,6 +31,7 @@ import { Route as ConsoleSettingsCredentialsRouteImport } from './routes/_consol
 import { Route as ConsoleSettingsMembersRouteImport } from './routes/_console/settings.members'
 import { Route as ConsoleSettingsProvidersRouteImport } from './routes/_console/settings.providers'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth/$'
+import { Route as ConsoleRunsRunIdStudioRouteImport } from './routes/_console/runs_.$runId_.studio'
 
 const ConsoleRoute = ConsoleRouteImport.update({
   id: '/_console',
@@ -144,6 +145,11 @@ const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
   path: '/api/auth/$',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ConsoleRunsRunIdStudioRoute = ConsoleRunsRunIdStudioRouteImport.update({
+  id: '/runs_/$runId_/studio',
+  path: '/runs/$runId/studio',
+  getParentRoute: () => ConsoleRoute,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof ConsoleIndexRoute
@@ -167,6 +173,7 @@ export interface FileRoutesByFullPath {
   '/settings/members': typeof ConsoleSettingsMembersRoute
   '/settings/providers': typeof ConsoleSettingsProvidersRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/runs/$runId/studio': typeof ConsoleRunsRunIdStudioRoute
 }
 export interface FileRoutesByTo {
   '/login': typeof LoginRoute
@@ -190,6 +197,7 @@ export interface FileRoutesByTo {
   '/settings/members': typeof ConsoleSettingsMembersRoute
   '/settings/providers': typeof ConsoleSettingsProvidersRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/runs/$runId/studio': typeof ConsoleRunsRunIdStudioRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -215,6 +223,7 @@ export interface FileRoutesById {
   '/_console/settings/members': typeof ConsoleSettingsMembersRoute
   '/_console/settings/providers': typeof ConsoleSettingsProvidersRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/_console/runs_/$runId_/studio': typeof ConsoleRunsRunIdStudioRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -240,6 +249,7 @@ export interface FileRouteTypes {
     | '/settings/members'
     | '/settings/providers'
     | '/api/auth/$'
+    | '/runs/$runId/studio'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/login'
@@ -263,6 +273,7 @@ export interface FileRouteTypes {
     | '/settings/members'
     | '/settings/providers'
     | '/api/auth/$'
+    | '/runs/$runId/studio'
   id:
     | '__root__'
     | '/_console'
@@ -287,6 +298,7 @@ export interface FileRouteTypes {
     | '/_console/settings/members'
     | '/_console/settings/providers'
     | '/api/auth/$'
+    | '/_console/runs_/$runId_/studio'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -451,6 +463,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiAuthSplatRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/_console/runs_/$runId_/studio': {
+      id: '/_console/runs_/$runId_/studio'
+      path: '/runs/$runId/studio'
+      fullPath: '/runs/$runId/studio'
+      preLoaderRoute: typeof ConsoleRunsRunIdStudioRouteImport
+      parentRoute: typeof ConsoleRoute
+    }
   }
 }
 
@@ -474,6 +493,7 @@ interface ConsoleRouteChildren {
   ConsoleSettingsCredentialsRoute: typeof ConsoleSettingsCredentialsRoute
   ConsoleSettingsMembersRoute: typeof ConsoleSettingsMembersRoute
   ConsoleSettingsProvidersRoute: typeof ConsoleSettingsProvidersRoute
+  ConsoleRunsRunIdStudioRoute: typeof ConsoleRunsRunIdStudioRoute
 }
 
 const ConsoleRouteChildren: ConsoleRouteChildren = {
@@ -496,6 +516,7 @@ const ConsoleRouteChildren: ConsoleRouteChildren = {
   ConsoleSettingsCredentialsRoute: ConsoleSettingsCredentialsRoute,
   ConsoleSettingsMembersRoute: ConsoleSettingsMembersRoute,
   ConsoleSettingsProvidersRoute: ConsoleSettingsProvidersRoute,
+  ConsoleRunsRunIdStudioRoute: ConsoleRunsRunIdStudioRoute,
 }
 
 const ConsoleRouteWithChildren =
